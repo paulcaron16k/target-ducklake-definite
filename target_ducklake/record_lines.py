@@ -88,6 +88,14 @@ __all__ = [
 _TEXT_TYPES = frozenset({"VARCHAR", "TEXT", "STRING"})
 _JSON = "JSON"
 _BOOLEAN = "BOOLEAN"
+# The staged types of a property whose existing integer or BOOLEAN column's
+# rule applies (DUCKLKD-169): a string's, or a number's. A date's, a time's
+# or another type's values keep the INSERT's cast, which says when no value
+# of the pair can load.
+_RETYPED_SOURCES = frozenset(
+    {"VARCHAR", "TEXT", "STRING", "DOUBLE", "FLOAT", "REAL", "DECIMAL", "NUMERIC"}
+    | {"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT"}
+)
 # The types of a date-time leaf whose text Python reads where DuckDB doesn't.
 _TIMESTAMP_TYPES = frozenset({"TIMESTAMP", "TIMESTAMPTZ"})
 _INTEGER_TYPES = frozenset(
@@ -269,12 +277,17 @@ class LineColumn(NamedTuple):
         name: The column's name, for messages.
         column_type: Its staged DuckDB type.
         container: Whether its property is declared an object or array.
+        table_type: The existing table's column type, when the table has
+            the column: an integer or BOOLEAN column's rule applies to the
+            values of a property staged as another type (a string staged as
+            VARCHAR, a number as DOUBLE), before the INSERT's cast.
     """
 
     path: tuple[str, ...]
     name: str
     column_type: str
     container: bool
+    table_type: str = ""
 
 
 @dataclass(frozen=True)
@@ -300,8 +313,12 @@ class ValueRules:
             match them ignoring case, as the Arrow staging matched them.
         declared: A STRUCT's field names: an object whose keys are all among
             them needs no matching.
-        texts_only: Whether every field with rules is a text field, so an
-            object holding only plain scalars needs nothing done.
+        kept: For a STRUCT, the types of each field with rules' values that
+            need nothing done (``_kept``): an object whose keys are its
+            fields' names and whose values are all of them is written as it
+            is.
+        element_kept: For a LIST whose elements have rules, the same for
+            its elements.
         element: The array's elements, when they need rules.
         shape: ``object`` for a STRUCT, ``array`` for a LIST: a number with
             a fraction there is refused as the staging would refuse it
@@ -317,7 +334,8 @@ class ValueRules:
     fields: Mapping[str, ValueRules] = field(default_factory=dict)
     struct: Mapping[str, str] | None = None
     declared: frozenset[str] = frozenset()
-    texts_only: bool = False
+    kept: Mapping[str, frozenset[type]] = field(default_factory=dict)
+    element_kept: frozenset[type] = frozenset()
     element: ValueRules | None = None
     shape: str = ""
 
@@ -342,18 +360,23 @@ def value_rules(columns: Iterable[LineColumn]) -> dict[str, ValueRules]:
 def _scalar_rules(tree: DuckDBScalar, column: LineColumn) -> ValueRules | None:
     """A top-level (or flattened) scalar column's rules; None if it needs none.
 
-    A property declared an object or array is JSON text whatever its value
-    (a string too), in a JSON or text column; a text column's other values
-    follow ``ValueRules.text``, as do a JSON column's.
+    An integer or BOOLEAN column's rule (``_typed_rule``) is by the table's
+    column type where the table has the column, so a string property of an
+    existing integer column is read as PostgreSQL reads integer text before
+    the INSERT casts it. A property declared an object or array is JSON text
+    whatever its value (a string too), in a JSON or text column; a text
+    column's other values follow ``ValueRules.text``, as do a JSON column's.
     """
     name = tree.name.upper().split("(")[0]
-    if name == _BOOLEAN:
-        return ValueRules(label=column.name, boolean=True)
+    retyped = column.table_type and name in _RETYPED_SOURCES
+    rule = _typed_rule(
+        _type_name(column.table_type if retyped else tree.name), column.name
+    )
+    if rule is not None:
+        return rule
     if len(column.path) > 1 and _type_name(tree.name) in _TIMESTAMP_TYPES:
         # Flattened from an object, which the singer-sdk doesn't parse.
         return ValueRules(label=column.name, instant=True)
-    if name in _INTEGER_TYPES:
-        return ValueRules(label=column.name, integer=name)
     if name not in _TEXT_TYPES and name != _JSON:
         return None
     if column.container:
@@ -361,13 +384,23 @@ def _scalar_rules(tree: DuckDBScalar, column: LineColumn) -> ValueRules | None:
     return ValueRules(label=column.name, text=True)
 
 
+def _typed_rule(name: str, label: str) -> ValueRules | None:
+    """An integer or BOOLEAN column's (or field's) rule, by its type's name."""
+    if name == _BOOLEAN:
+        return ValueRules(label=label, boolean=True)
+    if name in _INTEGER_TYPES:
+        return ValueRules(label=label, integer=name)
+    return None
+
+
 def _nested_rules(tree: DuckDBTypeTree, label: str) -> ValueRules | None:
     """A STRUCT's or LIST's (or a field's) rules; None for a field that needs none.
 
     A STRUCT always has rules, to match its keys ignoring case, and a LIST
     to refuse a number with a fraction (``shape``); a JSON field is JSON
-    text, a text field holds an object or array as JSON text, and a
-    timestamp field's text is in a form DuckDB reads.
+    text, a text field holds an object or array as JSON text, a timestamp
+    field's text is in a form DuckDB reads, and an integer or BOOLEAN field
+    follows its top-level column's rule (DUCKLKD-169).
     """
     if isinstance(tree, DuckDBStruct):
         fields = {
@@ -381,13 +414,20 @@ def _nested_rules(tree: DuckDBTypeTree, label: str) -> ValueRules | None:
             fields=fields,
             struct=struct,
             declared=frozenset(name for name, _ in tree.fields),
-            texts_only=all(child.text for child in fields.values()),
+            kept={name: _kept(child) for name, child in fields.items()},
             shape="object",
         )
     if isinstance(tree, DuckDBList):
         element = _nested_rules(tree.element, f"{label}[]")
-        return ValueRules(label=label, element=element, shape="array")
+        return ValueRules(
+            label=label,
+            element=element,
+            element_kept=frozenset() if element is None else _kept(element),
+            shape="array",
+        )
     name = _type_name(tree.name)
+    if (rule := _typed_rule(name, label)) is not None:
+        return rule
     whole, text, instant = (
         name == _JSON,
         name in _TEXT_TYPES,
@@ -409,7 +449,9 @@ def _place(
     parent = root.get(head, ValueRules())
     fields = dict(parent.fields)
     _place(fields, tuple(rest), node)
-    root[head] = ValueRules(fields=fields)
+    root[head] = ValueRules(
+        fields=fields, kept={name: _kept(child) for name, child in fields.items()}
+    )
 
 
 def _scalar(value: object, node: ValueRules) -> object:
@@ -528,23 +570,35 @@ def _kept(node: ValueRules) -> frozenset[type]:
 
 
 def _shallow(node: ValueRules) -> bool:
-    """Whether an object or array whose own values are plain needs nothing here.
+    """Whether an object or array may need nothing here, by its own values.
 
-    A STRUCT's object whose keys are all its fields' names, and whose fields
-    with rules are text fields; a LIST's array whose elements are text.
+    A STRUCT's object, or a LIST's array whose elements have rules
+    (``_plain_members``).
     """
-    if node.struct is not None:
-        return node.texts_only
-    return node.element is not None and node.element.text
+    return node.struct is not None or node.element is not None
 
 
 def _plain_members(value: object, node: ValueRules) -> bool:
-    """Whether ``value``, an object or array, needs nothing (``_shallow``)."""
+    """Whether ``value``, an object or array, needs nothing (``_shallow``).
+
+    An object whose keys are all the STRUCT's fields' names, each field
+    with rules holding a value of a type it keeps as it is; an array whose
+    elements are all of a type they keep.
+    """
     if type(value) is dict:
-        return value.keys() <= node.declared and _PLAIN.issuperset(
-            map(type, value.values())
-        )
-    return type(value) is list and _PLAIN.issuperset(map(type, value))
+        return value.keys() <= node.declared and _fields_kept(value, node)
+    return type(value) is list and _elements_kept(value, node)
+
+
+def _fields_kept(value: dict, node: ValueRules) -> bool:
+    """Whether each of the object's fields with rules needs nothing done."""
+    return all(type(value.get(name)) in kept for name, kept in node.kept.items())
+
+
+def _elements_kept(value: list, node: ValueRules) -> bool:
+    """Whether each of the array's elements needs nothing done."""
+    kept = node.element_kept
+    return all(type(item) in kept for item in value)
 
 
 def _encodes(value: object) -> bool:
@@ -572,6 +626,8 @@ class RecordLines:
         stream: str,
         strict: bool = False,
         logger: logging.Logger | None = None,
+        tombstones: str | None = None,
+        keys: Iterable[str] = (),
     ) -> None:
         """Start an empty batch; its file is written as lines accumulate.
 
@@ -582,6 +638,13 @@ class RecordLines:
             strict: Whether ``value_type_checking`` is strict: two keys of one
                 object for one STRUCT field fail rather than warn.
             logger: The stream's logger, for that warning.
+            tombstones: With ``delete_rows_with_deleted_at``, the property
+                that marks a record deleted (``_sdc_deleted_at``): such a
+                record's row isn't inserted, so a value of its other
+                properties that a rule refuses is written as it is, as the
+                INSERT's checks pass it over. Its key properties (``keys``)
+                are checked, since they find the row it deletes.
+            keys: The stream's key properties.
         """
         self.path = path
         # The top-level properties with rules, the types of their values that
@@ -592,6 +655,8 @@ class RecordLines:
         ]
         self._stream = stream
         self._strict = strict
+        self._tombstones = tombstones
+        self._keys = frozenset(keys)
         self._logger = logger or logging.getLogger(__name__)
         self._lines: list[str] = []
         self._size = 0
@@ -607,11 +672,18 @@ class RecordLines:
                 naming the stream and the property; or, under strict, for
                 two keys of one object that name one STRUCT field.
         """
+        deleted = self._tombstones is not None and (
+            record.get(self._tombstones) is not None
+        )
         for name, node, kept, shallow in self._rules:
             value = record.get(name)
             if type(value) in kept or (shallow and _plain_members(value, node)):
                 continue
-            record[name] = self._prepared(value, node)
+            try:
+                record[name] = self._prepared(value, node)
+            except ValueError:
+                if not deleted or name in self._keys:
+                    raise
         line = _ENCODER.encode(record) + "\n"
         if not line.isascii() and not _encodes(line):
             raise self._not_utf8(record)
@@ -651,7 +723,7 @@ class RecordLines:
         if isinstance(value, dict):
             return self._object(value, node)
         if node.element is not None and isinstance(value, list):
-            if node.element.text and _PLAIN.issuperset(map(type, value)):
+            if _elements_kept(value, node):
                 return value
             items = [self._prepared(item, node.element) for item in value]
             changed = any(new is not old for new, old in zip(items, value, strict=True))
@@ -677,7 +749,7 @@ class RecordLines:
             value = self._matched(value, node)
         if not node.fields:
             return value
-        if node.texts_only and _PLAIN.issuperset(map(type, value.values())):
+        if _fields_kept(value, node):
             return value
         copied = None
         for name, child in node.fields.items():

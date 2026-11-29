@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
@@ -257,3 +258,127 @@ class TestLoaded:
         """2**63 is BIGINT's range plus one: the cast refuses it."""
         with pytest.raises(ValueError, match="column 'i'"):
             _load(lake, {**ID, "i": INTEGER}, [{"id": 1, "i": "0x8000000000000000"}])
+
+
+NESTED = {
+    "o": {"type": ["null", "object"], "properties": {"n": INTEGER, "b": BOOLEAN}},
+    "ns": {"type": ["null", "array"], "items": INTEGER},
+    "bs": {"type": ["null", "array"], "items": BOOLEAN},
+}
+
+
+class TestNestedFields:
+    """A STRUCT's or LIST's integer and boolean fields (DUCKLKD-169)."""
+
+    def test_their_rules(self, lake: Lake) -> None:
+        """As a top-level column's, at any depth."""
+        _load(
+            lake,
+            {**ID, **NESTED},
+            [
+                {
+                    "id": 1,
+                    "o": {"n": "0x10", "b": "YES"},
+                    "ns": ["1_000", 2, None],
+                    "bs": ["on", -1, "2", False],
+                },
+            ],
+        )
+        assert lake.query("SELECT o.n, o.b, ns, bs FROM lake.s.t") == [
+            (16, True, [1000, 2, None], [True, False, True, False])
+        ]
+
+    @pytest.mark.parametrize(
+        ("record", "label"),
+        [
+            ({"o": {"n": "7.5"}}, "o.n"),
+            ({"o": {"b": "maybe"}}, "o.b"),
+            ({"ns": [1, "1e3"]}, "ns[]"),
+            ({"bs": ["nan"]}, "bs[]"),
+        ],
+    )
+    def test_other_values_fail_naming_the_field(
+        self, lake: Lake, record: dict, label: str
+    ) -> None:
+        """Text PostgreSQL refuses, which DuckDB's cast would round or read."""
+        with pytest.raises(
+            ValueError, match=rf"column {re.escape(repr(label))}: value"
+        ):
+            _load(lake, {**ID, **NESTED}, [{"id": 1, **record}])
+
+    def test_values_that_need_nothing_are_not_copied(self, tmp_path: Path) -> None:
+        """An object or array of plain numbers and booleans is written as it is."""
+        rules = value_rules(
+            [
+                LineColumn(("o",), "o", "STRUCT(n BIGINT, b BOOLEAN)", container=True),
+                LineColumn(("ns",), "ns", "BIGINT[]", container=True),
+            ]
+        )
+        lines = RecordLines(str(tmp_path / "r.jsonl"), rules, stream="t")
+        o, ns = {"n": 1, "b": True}, [1, 2, None]
+        record = {"o": o, "ns": ns}
+        lines.write(record)
+        assert record["o"] is o
+        assert record["ns"] is ns
+        lines.write(changed := {"o": {"n": "2", "b": "t"}, "ns": ["3"]})
+        lines.close()
+        assert changed == {"o": {"n": 2, "b": True}, "ns": [3]}
+
+
+class TestExistingColumns:
+    """A property staged as another type into an existing column (DUCKLKD-169)."""
+
+    def test_a_string_into_an_integer_column(self, lake: Lake) -> None:
+        """Read as PostgreSQL reads integer text, before the INSERT's cast."""
+        _load(lake, {**ID, "v": INTEGER}, [{"id": 1, "v": 1}])
+        _load(
+            lake,
+            {**ID, "v": {"type": ["null", "string"]}},
+            [{"id": 2, "v": "0x10"}, {"id": 3, "v": " 1_000 "}],
+            value_type_checking="strict",
+        )
+        assert lake.query("SELECT id, v FROM lake.s.t ORDER BY id") == [
+            (1, 1),
+            (2, 16),
+            (3, 1000),
+        ]
+
+    def test_fraction_text_into_an_integer_column_fails(self, lake: Lake) -> None:
+        """As PostgreSQL refuses it, where DuckDB's cast would load 7."""
+        _load(lake, {**ID, "v": INTEGER}, [{"id": 1, "v": 1}])
+        with pytest.raises(ValueError, match=r"value '7\.0' can't be loaded as BIGINT"):
+            _load(
+                lake, {**ID, "v": {"type": ["null", "string"]}}, [{"id": 2, "v": "7.0"}]
+            )
+
+    def test_a_string_key_into_an_integer_key(self, lake: Lake) -> None:
+        """Two spellings of one key are one row."""
+        _load(lake, {"id": {"type": "integer"}, "v": INTEGER}, [{"id": 1, "v": 1}])
+        _load(
+            lake,
+            {"id": {"type": "string"}, "v": INTEGER},
+            [{"id": "0x10", "v": 2}, {"id": "16", "v": 3}],
+        )
+        assert lake.query("SELECT id, v FROM lake.s.t ORDER BY id") == [(1, 1), (16, 3)]
+
+    def test_strings_and_numbers_into_a_boolean_column(self, lake: Lake) -> None:
+        """The boolean rule: -1 is false, where DuckDB's cast makes it true."""
+        _load(lake, {**ID, "b": BOOLEAN}, [{"id": 1, "b": True}])
+        _load(
+            lake,
+            {**ID, "b": {"type": ["null", "string"]}},
+            [{"id": 2, "b": "on"}, {"id": 3, "b": "-1"}],
+        )
+        _load(
+            lake,
+            {**ID, "b": {"type": ["null", "integer"]}},
+            [{"id": 4, "b": -1}, {"id": 5, "b": 5}],
+            value_type_checking="strict",
+        )
+        assert lake.query("SELECT id, b FROM lake.s.t ORDER BY id") == [
+            (1, True),
+            (2, True),
+            (3, False),
+            (4, False),
+            (5, True),
+        ]

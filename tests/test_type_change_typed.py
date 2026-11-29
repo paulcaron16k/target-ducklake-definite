@@ -4,8 +4,10 @@ DUCKLKD-142..145, after DUCKLKD-137 (a string property: test_type_change).
 DuckLake changes a column's type in place only to widen it, so the INSERT
 casts the staged values to the column's type:
 
-- a value the cast changes (a number other than 0 or 1 into BOOLEAN, a time
-  of day into DATE, a date into TIME) follows ``value_type_checking``;
+- a value the cast changes (a time of day into DATE, a date into TIME)
+  follows ``value_type_checking``;
+- a number into BOOLEAN follows the RECORD boolean rule (DUCKLKD-169): true
+  above 0, false at 0 or below; NaN fails the batch;
 - a date into TIMESTAMPTZ is midnight UTC (under other machine zones too:
   test_session_time_zone);
 - a pair DuckDB has no cast for (a number into DATE) fails at setup.
@@ -85,25 +87,27 @@ def _setup_warnings(warnings: pytest.LogCaptureFixture) -> list[str]:
 
 
 class TestNumbersIntoABooleanColumn:
-    """DUCKLKD-142: DuckDB casts any number but 0 to true."""
+    """DUCKLKD-142, DUCKLKD-169: the boolean rule, not DuckDB's cast.
+
+    DuckDB's cast makes any number but 0 true.
+    """
 
     # The declared type, and 0 and 1 in it.
     ZERO_ONE: ClassVar[list[tuple[dict, list]]] = [
         (INTEGER, [0, 1]),
         (NUMBER, [0.0, 1.0]),
     ]
-    # The declared type, a value other than 0 and 1, and its text in messages.
-    OTHER: ClassVar[list[tuple[dict, object, str]]] = [
-        (INTEGER, 5, "5"),
-        (INTEGER, -1, "-1"),
-        (NUMBER, 1.5, "1.5"),
-        # DuckDB casts each of these to true; staged as a DECIMAL(38, 9), they
-        # failed (NaN, inf) or rounded to 0 or 1 first.
-        (NUMBER, float("nan"), "nan"),
-        (NUMBER, float("inf"), "inf"),
-        (NUMBER, -float("inf"), "-inf"),
-        (NUMBER, 1e-320, "1e-320"),
-        (NUMBER, 0.9999999999, "0.9999999999"),
+    # The declared type, a value other than 0 and 1, and the boolean it loads
+    # as: true above 0, false at 0 or below.
+    OTHER: ClassVar[list[tuple[dict, object, bool]]] = [
+        (INTEGER, 5, True),
+        (INTEGER, -1, False),
+        (NUMBER, 1.5, True),
+        (NUMBER, -0.5, False),
+        (NUMBER, float("inf"), True),
+        (NUMBER, -float("inf"), False),
+        (NUMBER, 1e-320, True),
+        (NUMBER, 0.9999999999, True),
     ]
 
     @pytest.mark.parametrize("load_method", LOAD_METHODS)
@@ -134,57 +138,54 @@ class TestNumbersIntoABooleanColumn:
         assert "recreate the column as the declared type" in warned
         assert "Loaded as cast" not in warnings.text
 
-    @pytest.mark.parametrize(("schema", "value", "text"), OTHER)
-    def test_permissive_loads_other_numbers_as_true_with_a_warning(
+    @pytest.mark.parametrize("load_method", LOAD_METHODS)
+    @pytest.mark.parametrize(("schema", "value", "loaded"), OTHER)
+    def test_other_numbers_follow_the_boolean_rule_even_under_strict(  # noqa: PLR0913 (fixtures and parameters)
         self,
         lake: Lake,
         schema: dict,
         value: object,
-        text: str,
+        loaded: bool,  # noqa: FBT001
+        load_method: str,
         warnings: pytest.LogCaptureFixture,
-    ):
-        """Counted and sampled, per batch."""
+    ) -> None:
+        """Without a finding: the rule says what they are."""
         _earlier(lake, BOOLEAN, False)  # noqa: FBT003
-        _later(lake, schema, [value, 0])
-        assert _rows(lake) == [(1, "true"), (2, "false"), (7, "false")]
-        assert (
-            f"column 'v' is BOOLEAN, and 1 value(s) aren't 0 or 1, so they load "
-            f"as true: '{text}'. Loaded as cast"
-        ) in warnings.text
+        _later(
+            lake,
+            schema,
+            [value, 0],
+            load_method=load_method,
+            value_type_checking="strict",
+        )
+        kept = [] if load_method == "overwrite" else [(7, "false")]
+        assert _rows(lake) == [(1, str(loaded).lower()), (2, "false"), *kept]
+        assert "aren't 0 or 1" not in warnings.text
 
     @pytest.mark.parametrize("load_method", LOAD_METHODS)
-    @pytest.mark.parametrize(("schema", "value", "text"), OTHER)
-    def test_strict_fails_the_batch(
-        self, lake: Lake, schema: dict, value: object, text: str, load_method: str
-    ):
+    def test_nan_fails_the_batch(self, lake: Lake, load_method: str) -> None:
         """Before it is loaded or staged: the table keeps its rows."""
         _earlier(lake, BOOLEAN, False)  # noqa: FBT003
-        with pytest.raises(ValueError, match="value_type_checking is strict") as failed:
-            _later(
-                lake,
-                schema,
-                [value],
-                load_method=load_method,
-                value_type_checking="strict",
-            )
-        assert f"aren't 0 or 1, so they load as true: '{text}'" in str(failed.value)
+        with pytest.raises(
+            ValueError, match="column 'v': value nan can't be loaded as BOOLEAN"
+        ):
+            _later(lake, NUMBER, [float("nan")], load_method=load_method)
         assert _rows(lake) == [(7, "false")]
 
     @pytest.mark.parametrize("load_method", LOAD_METHODS)
     def test_in_a_mid_run_schema(self, lake: Lake, load_method: str):
         """At the batch after the change; an overwrite replaces nothing."""
         _earlier(lake, BOOLEAN, False)  # noqa: FBT003
-        with pytest.raises(ValueError, match="aren't 0 or 1"):
+        with pytest.raises(ValueError, match="can't be loaded as BOOLEAN"):
             _run(
                 lake,
                 [
                     _schema(_properties(BOOLEAN)),
                     *_records([{"id": 1, "v": True}]),
-                    _schema(_properties(INTEGER)),
-                    *_records([{"id": 2, "v": 5}]),
+                    _schema(_properties(NUMBER)),
+                    *_records([{"id": 2, "v": float("nan")}]),
                 ],
                 load_method=load_method,
-                value_type_checking="strict",
             )
         before_change = [] if load_method == "overwrite" else [(1, "true")]
         assert _rows(lake) == [*before_change, (7, "false")]
@@ -861,13 +862,12 @@ class TestSetup:
         )
         integers = _schema({"id": {"type": "integer"}, prop: INTEGER})
         _run(lake, [integers, *_records([{"id": 1, prop: 0}])], **config)
-        with pytest.raises(ValueError, match=rf"column '{column}' is BOOLEAN, and 1"):
-            _run(
-                lake,
-                [integers, *_records([{"id": 2, prop: 5}])],
-                value_type_checking="strict",
-                **config,
-            )
+        numbers = _schema({"id": {"type": "integer"}, prop: NUMBER})
+        with pytest.raises(
+            ValueError,
+            match=rf"column '{column}': value nan can't be loaded as BOOLEAN",
+        ):
+            _run(lake, [numbers, *_records([{"id": 2, prop: float("nan")}])], **config)
         dates = _schema({"id": {"type": "integer"}, prop: DATE})
         with pytest.raises(ValueError, match=rf"column '{column}' is BOOLEAN, and the"):
             _run(lake, [dates, *_records([{"id": 3, prop: "2024-01-02"}])], **config)

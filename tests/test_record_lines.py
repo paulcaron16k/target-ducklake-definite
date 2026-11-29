@@ -128,6 +128,7 @@ class TestLines:
                 fields={"y": ValueRules(label="s.y", whole=True)},
                 struct={"x": "x", "y": "y"},
                 declared=frozenset({"x", "y"}),
+                kept={"y": frozenset({type(None)})},
                 shape="object",
             ),
             "txt": ValueRules(label="txt", text=True),
