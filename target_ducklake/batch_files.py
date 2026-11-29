@@ -10,10 +10,18 @@ the last row of each key, in manifest and file order. A JSONL file is
 parsed once, into a temporary table that the counts of changed values and
 the ``COPY`` read; a Parquet file is read where it is.
 
-The files are read on a DuckDB connection of their own, without the catalog:
+BATCH files are read on a DuckDB instance of their own, without the catalog:
 a file in object storage is opened through its fsspec file system, given
-``batch_config.storage.params``, which is registered with that connection
-only, so the lake's own storage is never routed through fsspec.
+``batch_config.storage.params``, which is registered with that instance
+only, so the lake's own storage is never routed through fsspec, and no
+other staging sees another message's credentials. BATCH messages are
+staged one at a time, as they arrive.
+
+Batches of records, which the target drains in parallel (up to 10 streams
+at once), are staged on cursors of one instance shared by the run
+(``StagingDatabase``, DUCKLKD-164): one memory limit, one thread pool and
+one spill directory for all of them, as the lake connection has, rather
+than each staging taking the whole limit.
 """
 
 from __future__ import annotations
@@ -22,6 +30,8 @@ import contextlib
 import json
 import os
 import re
+import shutil
+import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
@@ -68,6 +78,7 @@ __all__ = [
     "BatchColumn",
     "FoundValues",
     "StagingContext",
+    "StagingDatabase",
     "batch_encoding",
     "stage_batch",
     "stage_records",
@@ -181,6 +192,7 @@ def stage_records(  # noqa: PLR0913 (the file and its columns, then the options)
     context: StagingContext,
     settings: Mapping[str, str],
     on_findings: Callable[[list[FoundValues]], None],
+    database: StagingDatabase | None = None,
 ) -> int:
     """Stage a batch of records, written as JSON lines, in one Parquet file.
 
@@ -195,8 +207,11 @@ def stage_records(  # noqa: PLR0913 (the file and its columns, then the options)
         staged_path: Where to write the staged file.
         stream: The stream, for messages.
         context: The staging rules of the stream's columns.
-        settings: DuckDB settings for the staging connection.
+        settings: DuckDB settings for the staging connection: its memory
+            limit, threads and temporary directory.
         on_findings: Told of the values the casts would change.
+        database: The run's shared staging instance, staged on with a
+            cursor of it; without it, a connection of its own.
 
     Returns:
         The rows staged.
@@ -207,7 +222,10 @@ def stage_records(  # noqa: PLR0913 (the file and its columns, then the options)
             the value.
     """
     keys = [column for column in columns if column.name.lower() in context.keys]
-    with _staging_connection(settings) as connection:
+    staging = (
+        _staging_connection(settings) if database is None else database.cursor(settings)
+    )
+    with staging as connection:
         try:
             files = _Files(connection, {}, stream=stream, keys=keys)
             source = files.records(path, columns)
@@ -240,6 +258,103 @@ def _staging_connection(
         yield connection
     finally:
         connection.close()
+
+
+class StagingDatabase:
+    """One in-memory DuckDB instance, whose cursors stage the run's records.
+
+    Opened at the first staging, with the lake connection's memory limit
+    (``limits``) and a spill directory of its own, and closed by the target
+    at the end of the run (``close``), its spill directory removed. Each
+    staging gets a cursor, in UTC; a cursor's temporary tables are its own.
+
+    DuckDB's ``threads`` is the instance's, not a cursor's: it is set to
+    the threads the stagings running now ask for together (each no more
+    than the row groups its batch fills, ``ducklakeSink._batch_staging_settings``),
+    and never more than the lake connection's. A lone batch of 10,000
+    records then stages on one thread, as on a connection of its own, and
+    ten parallel stagings share the lake's threads.
+    """
+
+    def __init__(
+        self, temp_directory: str, limits: Callable[[], tuple[str, int]]
+    ) -> None:
+        """A database to open at the first staging.
+
+        Args:
+            temp_directory: Where it spills what exceeds its memory limit;
+                removed at ``close``.
+            limits: The lake connection's memory limit and threads, read
+                when the instance opens.
+        """
+        self._temp_directory = temp_directory
+        self._limits = limits
+        self._lock = threading.Lock()
+        self._database: duckdb.DuckDBPyConnection | None = None
+        self._max_threads = 1
+        self._wanted = 0
+        self._threads = 0
+
+    @property
+    def is_open(self) -> bool:
+        """Whether a staging has opened the instance, and it isn't closed."""
+        return self._database is not None
+
+    @contextlib.contextmanager
+    def cursor(
+        self, settings: Mapping[str, str]
+    ) -> Iterator[duckdb.DuckDBPyConnection]:
+        """A cursor of the instance, in UTC, for one staging.
+
+        Args:
+            settings: The staging's settings (``stage_records``): its
+                threads count towards the instance's; its memory limit and
+                temporary directory are the instance's own.
+        """
+        wanted = max(1, int(settings.get("threads", 1)))
+        with self._lock:
+            database = self._opened()
+            cursor = database.cursor()
+            self._wanted += wanted
+            self._set_threads(database)
+        try:
+            cursor.execute(f"SET TimeZone = '{SESSION_TIME_ZONE}'")
+            yield cursor
+        finally:
+            cursor.close()
+            with self._lock:
+                self._wanted -= wanted
+                if self._database is not None and self._wanted:
+                    self._set_threads(self._database)
+
+    def close(self) -> None:
+        """Close the instance, if open, and remove its spill directory."""
+        with self._lock:
+            if self._database is not None:
+                self._database.close()
+                self._database = None
+        shutil.rmtree(self._temp_directory, ignore_errors=True)
+
+    def _opened(self) -> duckdb.DuckDBPyConnection:
+        """The instance, opened with the lake's memory limit if it isn't yet."""
+        if self._database is None:
+            memory_limit, threads = self._limits()
+            self._max_threads = max(1, threads)
+            self._database = duckdb.connect(
+                config={
+                    "memory_limit": memory_limit,
+                    "temp_directory": self._temp_directory,
+                }
+            )
+            self._threads = 0
+        return self._database
+
+    def _set_threads(self, database: duckdb.DuckDBPyConnection) -> None:
+        """The instance's threads: those asked for now, within the lake's."""
+        threads = max(1, min(self._max_threads, self._wanted))
+        if threads != self._threads:
+            database.execute(f"SET threads = {threads}")
+            self._threads = threads
 
 
 def _write_staged(
