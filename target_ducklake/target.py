@@ -10,6 +10,7 @@ import re
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+from pathlib import Path
 from typing import IO, TYPE_CHECKING, cast
 from urllib.parse import urlsplit
 
@@ -30,7 +31,7 @@ from singer_sdk.mapper import (
 )
 from singer_sdk.target_base import SQLTarget
 
-from target_ducklake.batch_files import batch_encoding
+from target_ducklake.batch_files import StagingDatabase, batch_encoding
 from target_ducklake.collisions import TableClaims, table_id
 from target_ducklake.layout import (
     DATE_TIME_TYPES,
@@ -172,6 +173,15 @@ class Targetducklake(SQLTarget):
         # the events count the run's tagged snapshots.
         self._nats = check_nats_config(self.config, self.logger)
         self.write_ledger = WriteLedger() if self._nats is not None else None
+        # The one DuckDB instance the sinks stage records on (DUCKLKD-164),
+        # opened at the first staging and closed at the end of the run.
+        self.staging_database = StagingDatabase(
+            str(
+                Path(self.config.get("temp_file_dir", "temp_files/"))
+                / f"staging_{self.run_id}"
+            ),
+            self._lake_limits,
+        )
         # The tables the streams load, to catch two streams that would undo
         # each other's rows in one (DUCKLKD-44).
         self.table_claims = TableClaims(self.logger, self.mapper)
@@ -245,6 +255,23 @@ class Targetducklake(SQLTarget):
             for sink in [*self._sinks_active.values(), *self._sinks_to_clear]:
                 cast("ducklakeSink", sink).remove_temp_files()
             raise
+        finally:
+            self.staging_database.close()
+
+    def _lake_limits(self) -> tuple[str, int]:
+        """The lake connection's memory limit and threads, for the staging instance.
+
+        So staging, however many streams drain at once, uses no more than
+        loading does.
+        """
+        memory_limit, threads = (
+            self._connector()
+            .execute(
+                "SELECT current_setting('memory_limit'), current_setting('threads')"
+            )
+            .fetchone()
+        )
+        return str(memory_limit), int(threads)
 
     def process_endofpipe(self) -> None:
         """Drain and clean up every sink, then publish writeCompleted events.

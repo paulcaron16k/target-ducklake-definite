@@ -34,6 +34,7 @@ from singer_sdk.sinks.core import JSONSchemaValidator
 from target_ducklake.batch_files import (
     BatchColumn,
     StagingContext,
+    StagingDatabase,
     stage_batch,
     stage_records,
 )
@@ -202,6 +203,22 @@ def _property_names(target: Target, stream_name: str, schema: dict) -> dict[str,
         for name in list(properties):
             properties.setdefault(conform_name(name), name)
     return properties
+
+
+def _run_shared(
+    target: object,
+) -> tuple[WriteLedger | None, TableClaims | None, StagingDatabase | None]:
+    """The target's objects its sinks share; each None when the target has none.
+
+    The staging instance only when it is one: a stand-in target (a mock, in
+    tests) stages each batch on a connection of its own.
+    """
+    staging = getattr(target, "staging_database", None)
+    return (
+        getattr(target, "write_ledger", None),
+        getattr(target, "table_claims", None),
+        staging if isinstance(staging, StagingDatabase) else None,
+    )
 
 
 def _stream_type_source(
@@ -489,12 +506,15 @@ class ducklakeSink(SQLSink):
         # table in setup (kept off for a table with nested columns).
         self.inlining = resolve_inlining(self.config, self.stream_name)
         self._inlining_limit = 0
-        # The run's record of commits, for writeCompleted events (DUCKLKD-86);
-        # None when they are off.
-        self._write_ledger: WriteLedger | None = getattr(target, "write_ledger", None)
-        # The tables the run's streams load (DUCKLKD-44); None without the
-        # target's (a sink built on its own, as in unit tests).
-        self._table_claims: TableClaims | None = getattr(target, "table_claims", None)
+        # What the run's sinks share, each None without the target's (a sink
+        # built on its own, as in unit tests): its record of commits, for
+        # writeCompleted events (DUCKLKD-86; None when they are off), the
+        # tables its streams load (DUCKLKD-44), and its one DuckDB instance
+        # for staging records (DUCKLKD-164; without it, each batch stages on
+        # a connection of its own).
+        self._write_ledger, self._table_claims, self._staging_database = _run_shared(
+            target
+        )
         # Drains the sink this one replaces for a new SCHEMA (DUCKLKD-124):
         # drain_replaced_sink(stream, for_overwrite=...); None without the
         # target's.
@@ -1654,6 +1674,7 @@ class ducklakeSink(SQLSink):
                 context=self._staging_context(records=True),
                 settings=self._batch_staging_settings(rows=self.current_size),
                 on_findings=lambda found: self._report_findings(found, files=False),
+                database=self._staging_database,
             )
             self.logger.info(
                 "Staged %d record(s) of %s as %d row(s) in %s",
