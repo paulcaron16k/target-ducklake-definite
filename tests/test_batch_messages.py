@@ -22,6 +22,7 @@ import fsspec
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from singer_sdk import metrics as sdk_metrics
 from singer_sdk.exceptions import StreamMapConfigError
 
 from target_ducklake.batch_sql import (
@@ -1208,3 +1209,40 @@ class TestZonedParquetTimestamps:
         lake.query("DROP TABLE lake.s.t")
         assert batch == self._record_load(lake, text, convert_tz_to_utc=True)
         assert batch[0][0] == dt.datetime(2024, 1, 1, 12)  # noqa: DTZ001
+
+
+def _record_count(points: list[dict]) -> int:
+    """The record_count the singer-sdk's metrics logged for stream t."""
+    return sum(
+        point["value"]
+        for point in points
+        if point["metric"] == "record_count" and point["tags"].get("stream") == "t"
+    )
+
+
+@pytest.mark.parametrize("fmt", ["jsonl", "parquet"])
+def test_record_count_counts_the_rows_read(
+    lake: Lake, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fmt: str
+) -> None:
+    """Duplicates of a key included, as RECORD counts records (DUCKLKD-173).
+
+    The points are taken as the singer-sdk logs them: it configures its
+    loggers as the target starts, so a handler added before is dropped.
+    """
+    points: list[dict] = []
+    monkeypatch.setattr(
+        sdk_metrics, "log", lambda _logger, point: points.append(point.to_dict())
+    )
+    rows = [{"id": 1, "name": n} for n in "abc"] + [{"id": 2, "name": "d"}]
+    url = (
+        _jsonl(tmp_path / "a.jsonl", rows)
+        if fmt == "jsonl"
+        else _parquet(tmp_path / "a.parquet", pa.Table.from_pylist(rows))
+    )
+    _listen(lake, [_schema(), _batch([url], fmt)])
+    assert _rows(lake, columns="id, name") == [(1, "c"), (2, "d")]
+    assert _record_count(points) == len(rows)
+    points.clear()
+    lake.query("DROP TABLE lake.s.t")
+    _listen(lake, [_schema(), *_records(rows)])
+    assert _record_count(points) == len(rows)

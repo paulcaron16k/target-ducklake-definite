@@ -1738,7 +1738,7 @@ class ducklakeSink(SQLSink):
         if not files:
             return
         staged = self._next_temp_file()
-        rows = stage_batch(
+        staged_rows = stage_batch(
             files,
             encoding,
             self._batch_columns(self._batch_metadata(version, time_extracted)),
@@ -1751,14 +1751,16 @@ class ducklakeSink(SQLSink):
             on_findings=lambda found: self._report_findings(found, files=True),
         )
         self.logger.info(
-            "Staged %d row(s) of %d BATCH file(s) for %s in %s",
-            rows,
+            "Staged %d of %d row(s) read from %d BATCH file(s) for %s in %s",
+            staged_rows.staged,
+            staged_rows.read,
             len(files),
             self.stream_name,
             staged,
         )
-        self.record_counter_metric.increment(rows)
-        if not rows:
+        # Rows read, as RECORD messages count the records received.
+        self.record_counter_metric.increment(staged_rows.read)
+        if not staged_rows.staged:
             Path(staged).unlink(missing_ok=True)
             return
         if self.include_sdc_metadata_properties and version is not None:
