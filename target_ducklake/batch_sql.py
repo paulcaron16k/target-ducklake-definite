@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import re
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Union
 
@@ -50,9 +51,11 @@ from target_ducklake.duckdb_types import (
 )
 from target_ducklake.insert_casts import (
     DATE,
+    DATE_TIME,
     FRACTION,
     TIME,
     InsertCast,
+    is_timestamptz,
     text_rounded,
     type_family,
 )
@@ -77,6 +80,7 @@ __all__ = [
     "StagingContext",
     "jsonl_read_types",
     "projection",
+    "zoned_timestamp",
 ]
 
 JSON = DuckDBScalar("JSON")
@@ -85,6 +89,12 @@ VARCHAR = DuckDBScalar("VARCHAR")
 # UUID's 16 bytes when the writer didn't mark it with Parquet's UUID type.
 UUID_BYTES = DuckDBScalar("UUID_BYTES")
 _UUID = DuckDBScalar("UUID")
+# A Parquet timestamp in an Arrow time zone other than UTC (``zoned_timestamp``),
+# which DuckDB reads as a TIMESTAMPTZ, its zone lost.
+_ZONED = "ZONED_TIMESTAMP "
+_TIMESTAMPTZ = DuckDBScalar("TIMESTAMP WITH TIME ZONE")
+_TIMESTAMP = DuckDBScalar("TIMESTAMP")
+_FIXED_OFFSET = re.compile(r"([+-])([0-9]{2}):?([0-9]{2})")
 _BIGINT = DuckDBScalar("BIGINT")
 _NULL = DuckDBScalar("NULL")
 # A property the file has no column for.
@@ -462,6 +472,41 @@ def _convert(
     return _to_scalar(expr, source, target.name, at, found)
 
 
+def zoned_timestamp(zone: str) -> DuckDBScalar:
+    """The source type of a Parquet timestamp in ``zone``, its Arrow time zone.
+
+    DuckDB reads it as a TIMESTAMPTZ, the instant, and drops the zone. Into
+    a TIMESTAMP column, a record's date-time with an offset stores its own
+    wall time (DuckDB's cast drops the offset), so a Parquet value stores
+    its wall time in its zone, not in UTC (DUCKLKD-172).
+    """
+    return DuckDBScalar(_ZONED + zone)
+
+
+def _from_zone(
+    expr: str, source: DuckDBTypeTree, column_type: str, at: _At
+) -> tuple[str, DuckDBTypeTree]:
+    """A zoned Parquet timestamp (``zoned_timestamp``) as DuckDB's own type.
+
+    Its wall time in its zone into a TIMESTAMP column, as a record's offset
+    is dropped; its instant anywhere else, and where a date-time stages as
+    UTC (``convert_tz_to_utc``, a DATE or TIME column), as a record's is.
+    """
+    if not (isinstance(source, DuckDBScalar) and source.name.startswith(_ZONED)):
+        return expr, source
+    zone = source.name.removeprefix(_ZONED)
+    naive = type_family(column_type) == DATE_TIME and not is_timestamptz(column_type)
+    if not naive or at.utc or at.converts_tz:
+        return expr, _TIMESTAMPTZ
+    if offset := _FIXED_OFFSET.fullmatch(zone):
+        # DuckDB's time zones are named; a fixed offset is added to UTC's
+        # wall time (the session is in UTC).
+        sign, hours, minutes = offset.groups()
+        interval = f"INTERVAL '{int(hours)} hours {int(minutes)} minutes'"
+        return f"(CAST({expr} AS TIMESTAMP) {sign} {interval})", _TIMESTAMP
+    return f"timezone({quote_literal(zone)}, {expr})", _TIMESTAMP
+
+
 def _to_scalar(
     expr: str,
     source: DuckDBTypeTree,
@@ -471,6 +516,7 @@ def _to_scalar(
 ) -> str:
     """SQL converting a value of type ``source`` to a scalar column's staging type."""
     target = DuckDBScalar(column_type)
+    expr, source = _from_zone(expr, source, column_type, at)
     if source == UUID_BYTES:
         expr, source = f"CAST(hex({expr}) AS UUID)", _UUID
     if _is_json(target):

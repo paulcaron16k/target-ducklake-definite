@@ -1565,8 +1565,9 @@ class ducklakeSink(SQLSink):
     def _staging_context(self, *, records: bool) -> StagingContext:
         """The staging rules of the stream's columns, for records or BATCH files.
 
-        ``convert_tz_to_utc`` applies to records' date-time columns and
-        leaves; records are written as ``record_lines``.
+        ``convert_tz_to_utc`` applies to the date-time columns and leaves of
+        records and BATCH files alike (DUCKLKD-172); records are written as
+        ``record_lines``.
         """
         return StagingContext(
             keys=frozenset(key.lower() for key in self.key_properties),
@@ -1574,7 +1575,7 @@ class ducklakeSink(SQLSink):
             cast_checked=frozenset(name.lower() for name in self._checked_casts),
             convert_tz_paths=(
                 frozenset(path.lower() for path in date_time_paths(self.flatten_schema))
-                if records and self.convert_tz_to_utc
+                if self.convert_tz_to_utc
                 else frozenset()
             ),
             record_lines=records,

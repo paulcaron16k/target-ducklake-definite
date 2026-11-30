@@ -16,7 +16,7 @@ import io
 import json
 import uuid
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import fsspec
 import pyarrow as pa
@@ -1095,3 +1095,100 @@ class TestExactValues:
         properties = {"id": {"type": "integer"}}
         _listen(lake, [_schema(properties=properties), _batch([url], "parquet")])
         assert _rows(lake, columns="id") == [(99,)]
+
+
+# The TIMESTAMPTZ column as text: fetching one into Python needs pytz.
+COLUMNS_ZONED = "t, CAST(z AS VARCHAR), o.t, l[1]"
+
+
+class TestZonedParquetTimestamps:
+    """A Parquet timestamp in a time zone, as the same instant on a RECORD.
+
+    DuckDB reads it as an instant and drops the zone. A record's date-time
+    with an offset stores its own wall time in a TIMESTAMP column (DuckDB's
+    cast drops the offset), or UTC's with ``convert_tz_to_utc``; so does a
+    Parquet value, in its own zone (DUCKLKD-172).
+    """
+
+    INSTANT = dt.datetime(2024, 1, 1, 12, tzinfo=dt.timezone.utc)
+    NAIVE: ClassVar[dict[str, str]] = {
+        "type": "string",
+        "format": "date-time",
+        "x-sql-datatype": "timestamp",
+    }
+    PROPERTIES: ClassVar[dict[str, Any]] = {
+        "id": {"type": "integer"},
+        "t": NAIVE,
+        "z": {"type": "string", "format": "date-time"},
+        "o": {"type": "object", "properties": {"t": NAIVE}},
+        "l": {"type": "array", "items": NAIVE},
+    }
+
+    def _parquet_load(
+        self, lake: Lake, tmp_path: Path, zone: str, **config: object
+    ) -> list[tuple]:
+        zoned = pa.timestamp("us", tz=zone)
+        table = pa.table(
+            {
+                "id": [1],
+                "t": pa.array([self.INSTANT], zoned),
+                "z": pa.array([self.INSTANT], zoned),
+                "o": pa.array([{"t": self.INSTANT}], pa.struct([("t", zoned)])),
+                "l": pa.array([[self.INSTANT]], pa.list_(zoned)),
+            }
+        )
+        url = _parquet(tmp_path / "a.parquet", table)
+        schema = _schema(properties=self.PROPERTIES)
+        _listen(lake, [schema, _batch([url], "parquet")], **config)
+        return _rows(lake, columns=COLUMNS_ZONED)
+
+    def _record_load(self, lake: Lake, text: str, **config: object) -> list[tuple]:
+        record = {"id": 1, "t": text, "z": text, "o": {"t": text}, "l": [text]}
+        _listen(
+            lake,
+            [_schema(properties=self.PROPERTIES), *_records([record])],
+            **config,
+        )
+        return _rows(lake, columns=COLUMNS_ZONED)
+
+    @pytest.mark.parametrize(
+        ("zone", "text", "wall"),
+        [
+            ("America/New_York", "2024-01-01T07:00:00-05:00", 7),
+            ("Asia/Kolkata", "2024-01-01T17:30:00+05:30", 17),
+            ("+02:00", "2024-01-01T14:00:00+02:00", 14),
+            ("-03:30", "2024-01-01T08:30:00-03:30", 8),
+            ("UTC", "2024-01-01T12:00:00Z", 12),
+        ],
+    )
+    @pytest.mark.parametrize("convert", [False, True], ids=["keep", "convert"])
+    def test_as_the_same_instant_on_a_record(  # noqa: PLR0913 (parametrized)
+        self,
+        lake: Lake,
+        tmp_path: Path,
+        zone: str,
+        text: str,
+        wall: int,
+        *,
+        convert: bool,
+    ) -> None:
+        """The wall time in its zone, or UTC's; the TIMESTAMPTZ column the instant."""
+        config = {"convert_tz_to_utc": convert}
+        parquet = self._parquet_load(lake, tmp_path, zone, **config)
+        lake.query("DROP TABLE lake.s.t")
+        assert parquet == self._record_load(lake, text, **config)
+        (naive, instant, *_) = parquet[0]
+        assert naive.hour == (12 if convert else wall)
+        assert instant == "2024-01-01 12:00:00+00"
+
+    def test_a_jsonl_offset_with_convert_tz_to_utc(self, lake: Lake, tmp_path: Path):
+        """A JSONL file's text is converted to UTC, as a record's is."""
+        text = "2024-01-01T07:00:00-05:00"
+        record = {"id": 1, "t": text, "z": text, "o": {"t": text}, "l": [text]}
+        url = _jsonl(tmp_path / "a.jsonl", [record])
+        schema = _schema(properties=self.PROPERTIES)
+        _listen(lake, [schema, _batch([url], "jsonl")], convert_tz_to_utc=True)
+        batch = _rows(lake, columns=COLUMNS_ZONED)
+        lake.query("DROP TABLE lake.s.t")
+        assert batch == self._record_load(lake, text, convert_tz_to_utc=True)
+        assert batch[0][0] == dt.datetime(2024, 1, 1, 12)  # noqa: DTZ001
