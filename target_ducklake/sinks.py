@@ -942,6 +942,7 @@ class ducklakeSink(SQLSink):
                 column["name"],
                 column["type"],
                 _declares_container(self.flatten_schema.get(column["name"], {})),
+                self._table_types.get(column["name"].lower(), ""),
             )
             for column in self.staged_columns
             if column["name"] in paths
@@ -1628,6 +1629,8 @@ class ducklakeSink(SQLSink):
             stream=self.stream_name,
             strict=self.config.get("value_type_checking") == STRICT,
             logger=self.logger,
+            tombstones=DELETED_AT_COLUMN if self.delete_marked else None,
+            keys=self.key_properties,
         )
 
     def process_record(self, record: dict, context: dict) -> None:

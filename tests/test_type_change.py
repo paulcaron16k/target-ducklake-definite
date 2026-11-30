@@ -2,13 +2,18 @@
 
 DUCKLKD-137. DuckLake can't change the column to VARCHAR, so text of the
 column's type loads as before, and a batch with other text fails before it is
-loaded or staged, naming the column, its type and the values.
+loaded or staged, naming the column, its type and the values. Text for an
+integer or BOOLEAN column follows that column's RECORD rule first
+(DUCKLKD-169): the first value it refuses fails the batch, naming the row
+(``_refused``).
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import re
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import patch
@@ -57,6 +62,18 @@ EARLIER: dict[str, tuple[dict, object, str, str, str, str]] = {
     "json": ({"type": ["null", "object"]}, {"a": 1}, "JSON", '{"a": 1}', "[2]", "[2]"),
 }
 LOAD_METHODS = ["append", "merge", "overwrite"]
+# The kinds whose column's RECORD rule reads text before the INSERT's cast.
+RULED = {"integer", "boolean"}
+
+
+def _refused(column: str, value: str, column_type: str) -> str:
+    """The pattern of a RECORD rule's refusal of ``value`` (DUCKLKD-169)."""
+    return (
+        rf"column '{column}': value '{value}' can't be loaded as {column_type}, "
+        "so the batch wasn't loaded"
+    )
+
+
 # type_source typing v a date, for TestTypeSourceKeepingText.
 DATE_SOURCE = {"type_source": {"v": "date"}}
 
@@ -188,15 +205,19 @@ class TestOtherTextFails:
             f"stream 'orders', table orders: column 'v' is {column_type}, "
             "and 1 value(s) aren't: 'abc'."
         )
-        with pytest.raises(ValueError, match="column 'v' is") as refused:
+        pattern = (
+            _refused("v", "abc", column_type) if kind in RULED else "column 'v' is"
+        )
+        with pytest.raises(ValueError, match=pattern) as refused:
             _run(
                 lake,
                 [_schema(_properties(STRING)), *_records([{"id": 1, "v": "abc"}])],
                 load_method=load_method,
             )
-        assert message in str(refused.value)
-        assert "The batch wasn't loaded." in str(refused.value)
-        assert "recreate the column as the declared type" in str(refused.value)
+        if kind not in RULED:
+            assert message in str(refused.value)
+            assert "The batch wasn't loaded." in str(refused.value)
+            assert "recreate the column as the declared type" in str(refused.value)
         assert _rows(lake) == [(7, earlier)]
         assert _column_type(lake) == [(column_type,)]
 
@@ -205,7 +226,8 @@ class TestOtherTextFails:
         """Batches before it load (or are staged); none after it is staged.
 
         An overwrite fails there, not at the end of the run, and replaces
-        nothing: the table keeps the earlier run's rows.
+        nothing: the table keeps the earlier run's rows. The integer rule
+        writes '1' as 1, and refuses 'x' before its batch is staged.
         """
         _load_earlier(lake)
         staged = []
@@ -218,7 +240,7 @@ class TestOtherTextFails:
 
         with (
             patch.object(sinks, "stage_records", spy),
-            pytest.raises(ValueError, match=r"column 'v' is BIGINT, and 1 value"),
+            pytest.raises(ValueError, match=_refused("v", "x", "BIGINT")),
         ):
             _run(
                 lake,
@@ -229,7 +251,7 @@ class TestOtherTextFails:
                 load_method=load_method,
                 batch_size_rows=1,
             )
-        assert staged == [["1"], ["x"]]
+        assert staged == [[1]]
         loaded = [] if load_method == "overwrite" else [(0, "1")]
         assert _rows(lake) == [*loaded, (7, "5")]
 
@@ -237,7 +259,7 @@ class TestOtherTextFails:
     def test_a_key_that_doesnt_cast(self, lake: Lake, load_method: str):
         """A merge couldn't match it: refused alike."""
         _load_earlier(lake)
-        with pytest.raises(ValueError, match=r"column 'id' is BIGINT, and 1 value"):
+        with pytest.raises(ValueError, match=_refused("id", "seven", "BIGINT")):
             _run(
                 lake,
                 [
@@ -256,7 +278,7 @@ class TestOtherTextFails:
         replaces nothing.
         """
         _load_earlier(lake)
-        with pytest.raises(ValueError, match=r"column 'v' is BIGINT"):
+        with pytest.raises(ValueError, match=_refused("v", "x", "BIGINT")):
             _run(
                 lake,
                 [
@@ -272,9 +294,9 @@ class TestOtherTextFails:
 
     def test_the_values_are_counted_sampled_and_cut(self, lake: Lake):
         """Distinct and sorted, three at most, each cut to 40 characters."""
-        _load_earlier(lake)
-        values = ["a" * 100, "b", "c", "d", "b", "9"]
-        with pytest.raises(ValueError, match="column 'v' is BIGINT") as refused:
+        _load_earlier(lake, "date")
+        values = ["a" * 100, "b", "c", "d", "b", "2024-01-02"]
+        with pytest.raises(ValueError, match="column 'v' is DATE") as refused:
             _run(
                 lake,
                 [
@@ -288,17 +310,20 @@ class TestOtherTextFails:
         """In one error."""
         properties = {
             "id": {"type": "integer"},
-            "a": {"type": "integer"},
-            "b": {"type": "boolean"},
+            "a": EARLIER["number"][0],
+            "b": EARLIER["date"][0],
         }
-        _run(lake, [_schema(properties), *_records([{"id": 1, "a": 1, "b": True}])])
+        _run(
+            lake,
+            [_schema(properties), *_records([{"id": 1, "a": 1.5, "b": "2024-01-02"}])],
+        )
         strings = {"id": {"type": "integer"}, "a": STRING, "b": STRING}
-        with pytest.raises(ValueError, match="column 'a' is BIGINT") as refused:
+        with pytest.raises(ValueError, match="column 'a' is DECIMAL") as refused:
             _run(
                 lake, [_schema(strings), *_records([{"id": 2, "a": "x", "b": "maybe"}])]
             )
         message = str(refused.value)
-        assert "column 'b' is BOOLEAN, and 1 value(s) aren't: 'maybe'" in message
+        assert "column 'b' is DATE, and 1 value(s) aren't: 'maybe'" in message
 
 
 class TestRowsMarkedDeleted:
@@ -343,7 +368,7 @@ class TestRowsMarkedDeleted:
     def test_its_key_is_checked(self, lake: Lake, load_method: str):
         """Its key is cast to find the row it deletes."""
         self._earlier(lake)
-        with pytest.raises(ValueError, match=r"column 'id' is BIGINT, and 1 value"):
+        with pytest.raises(ValueError, match=_refused("id", "seven", "BIGINT")):
             _run(
                 lake,
                 [
@@ -361,8 +386,6 @@ class TestTextChangedByTheCast:
 
     # The earlier type, the text, and what it loads as.
     CHANGED: ClassVar[list[tuple[str, str, str]]] = [
-        ("integer", "1.5", "2"),
-        ("integer", "0x10", "16"),
         ("number", "1.0000000005", "1.000000001"),
         ("number", "1.0000000005e0", "1.000000001"),
         ("date", "2024-01-02T23:59:59+05:00", "2024-01-02"),
@@ -414,9 +437,9 @@ class TestTextChangedByTheCast:
     @pytest.mark.parametrize(
         ("kind", "text", "loaded"),
         [
-            ("integer", "7.0", "7"),
-            ("integer", "1e3", "1000"),
             ("integer", " 7 ", "7"),
+            ("integer", "0x10", "16"),
+            ("integer", "1_000", "1000"),
             ("number", "1.123456789", "1.123456789"),
             ("date", "2024-01-02T00:00:00Z", "2024-01-02"),
         ],
@@ -433,9 +456,23 @@ class TestTextChangedByTheCast:
         )
         assert _rows(lake)[0][1].startswith(loaded)
 
+    @pytest.mark.parametrize("text", ["1.5", "7.0", "1e3"])
+    def test_integer_text_postgresql_refuses_fails(self, lake: Lake, text: str) -> None:
+        """Whatever value_type_checking is, where DuckDB's cast would load it."""
+        _load_earlier(lake)
+        with pytest.raises(ValueError, match=_refused("v", re.escape(text), "BIGINT")):
+            _run(
+                lake, [_schema(_properties(STRING)), *_records([{"id": 1, "v": text}])]
+            )
+        assert _rows(lake) == [(7, "5")]
+
 
 class TestKeysThatCastToOneKey:
-    """'7' and '7.0' in one batch load as two rows with key 7."""
+    """'7' and '7.0' in one batch load as two rows with key 7 of a DECIMAL key.
+
+    An integer key's text is the number its rule reads, so '7' and '0x7' are
+    one key there (DUCKLKD-169, ``test_record_int_bool``).
+    """
 
     MESSAGES: ClassVar[list[dict]] = [
         _schema(_properties(STRING, key=STRING)),
@@ -444,14 +481,23 @@ class TestKeysThatCastToOneKey:
     # The loads that match rows by key.
     BY_KEY: ClassVar[list[str]] = ["merge", "overwrite"]
 
+    @staticmethod
+    def _earlier(lake: Lake) -> None:
+        """A table whose key is DECIMAL(38,9): row 7."""
+        properties = _properties(EARLIER["integer"][0], key={"type": "number"})
+        _run(lake, [_schema(properties), *_records([{"id": 7, "v": 5}])])
+
     @pytest.mark.parametrize("load_method", BY_KEY)
     def test_permissive_warns(
         self, lake: Lake, load_method: str, caught: pytest.LogCaptureFixture
     ):
         """The texts of the key are named."""
-        _load_earlier(lake)
+        self._earlier(lake)
         _run(lake, self.MESSAGES, load_method=load_method)
-        assert sorted(_rows(lake)) == [(7, "1"), (7, "2")]
+        assert sorted(_rows(lake)) == [
+            (Decimal("7.000000000"), "1"),
+            (Decimal("7.000000000"), "2"),
+        ]
         assert (
             "1 key value(s) cast to the key of another, so their records load as "
             "separate rows with one key: '7' = '7.0'"
@@ -460,7 +506,7 @@ class TestKeysThatCastToOneKey:
     @pytest.mark.parametrize("load_method", BY_KEY)
     def test_strict_fails_the_batch(self, lake: Lake, load_method: str):
         """The table keeps its rows."""
-        _load_earlier(lake)
+        self._earlier(lake)
         with pytest.raises(ValueError, match=r"'7' = '7\.0'.*strict"):
             _run(
                 lake,
@@ -468,15 +514,19 @@ class TestKeysThatCastToOneKey:
                 load_method=load_method,
                 value_type_checking="strict",
             )
-        assert _rows(lake) == [(7, "5")]
+        assert _rows(lake) == [(Decimal("7.000000000"), "5")]
 
     def test_append_keeps_every_row_anyway(
         self, lake: Lake, caught: pytest.LogCaptureFixture
     ):
         """It doesn't match rows by key, so nothing is checked, even under strict."""
-        _load_earlier(lake)
+        self._earlier(lake)
         _run(lake, self.MESSAGES, load_method="append", value_type_checking="strict")
-        assert sorted(_rows(lake)) == [(7, "1"), (7, "2"), (7, "5")]
+        assert sorted(_rows(lake)) == [
+            (Decimal("7.000000000"), "1"),
+            (Decimal("7.000000000"), "2"),
+            (Decimal("7.000000000"), "5"),
+        ]
         assert "key value(s)" not in caught.text
 
     def test_only_within_a_batch(self, lake: Lake, caught: pytest.LogCaptureFixture):
@@ -485,7 +535,7 @@ class TestKeysThatCastToOneKey:
         With one record per batch, '7' and '7.0' are each alone in theirs,
         and the overwrite's last row per key (DUCKLKD-136) is by text.
         """
-        _load_earlier(lake)
+        self._earlier(lake)
         _run(
             lake,
             self.MESSAGES,
@@ -493,7 +543,10 @@ class TestKeysThatCastToOneKey:
             batch_size_rows=1,
             value_type_checking="strict",
         )
-        assert sorted(_rows(lake)) == [(7, "1"), (7, "2")]
+        assert sorted(_rows(lake)) == [
+            (Decimal("7.000000000"), "1"),
+            (Decimal("7.000000000"), "2"),
+        ]
         assert "key value(s)" not in caught.text
 
 
@@ -518,9 +571,7 @@ class TestColumnNames:
         _run(lake, [_schema(integer), *_records([{"id": 7, prop: 5}])], **config)
         strings = {"id": {"type": "integer"}, prop: STRING}
         _run(lake, [_schema(strings), *_records([{"id": 1, prop: "6"}])], **config)
-        with pytest.raises(
-            ValueError, match=rf"column '{column}' is BIGINT, and 1 value"
-        ):
+        with pytest.raises(ValueError, match=_refused(column, "x", "BIGINT")):
             _run(lake, [_schema(strings), *_records([{"id": 2, prop: "x"}])], **config)
         query = f'SELECT id, "{column}" FROM lake.s.orders ORDER BY id'  # noqa: S608
         assert lake.query(query) == [(1, 6), (7, 5)]
