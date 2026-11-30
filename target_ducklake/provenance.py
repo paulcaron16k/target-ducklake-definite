@@ -55,10 +55,15 @@ class CommitProvenance(NamedTuple):
     rows: int | None = None
     operation: str | None = None
 
-    def extra_info(self, run_id: str | None) -> str:
-        """The commit's extra info: a compact JSON object, unset keys left out."""
+    def extra_info(self, run_id: str | None, commit_id: str | None = None) -> str:
+        """The commit's extra info: a compact JSON object, unset keys left out.
+
+        ``commit_id`` names this one commit, so a retry can tell whether it
+        landed (DUCKLKD-171).
+        """
         info: dict[str, Any] = {
             "run_id": run_id,
+            "commit_id": commit_id,
             "stream": self.stream,
             "load_method": self.load_method,
             "rows": self.rows,

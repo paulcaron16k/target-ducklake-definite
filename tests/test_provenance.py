@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import re
 from typing import TYPE_CHECKING, Any
 
 import duckdb
@@ -116,13 +117,16 @@ class TestThroughListen:
     """Read back from the catalog's snapshots (SQLite, and Postgres when set)."""
 
     def test_a_merge_names_the_stream_load_method_and_rows(self, lake: Lake):
-        """The commit names the run, the stream, the load method and its rows."""
+        """The commit names the run, itself, the stream, load method and rows."""
         loader = _run(lake, {"orders": RECORDS}, keys=["id"])
+        ((_, info),) = _commits(lake)
+        assert re.fullmatch("[0-9a-f]{32}", info["commit_id"])
         assert _commits(lake) == [
             (
                 "orders: merge, 2 rows",
                 {
                     "run_id": _run_id(loader),
+                    "commit_id": info["commit_id"],
                     "stream": "orders",
                     "load_method": "merge",
                     "rows": 2,
