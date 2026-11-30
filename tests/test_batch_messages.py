@@ -499,7 +499,7 @@ class TestRefused:
                 {"id": pa.array([1, None], pa.int64()), "name": ["a", "b"]}
             )
             url = _parquet(tmp_path / "a.parquet", table)
-        with pytest.raises(ValueError) as e:
+        with pytest.raises(ValueError, match="the key is null or missing") as e:
             _listen(lake, [_schema(), _batch([url], fmt)])
         assert (
             f"stream 't', BATCH file {url}, {where}, key property 'id': the key is "
@@ -552,6 +552,22 @@ class TestRefused:
         url = _jsonl(tmp_path / "a.jsonl", [{"id": 1}, {"id": 2}])
         _listen(lake, [_schema(properties=properties), _batch([url], "jsonl")])
         assert _rows(lake, columns="id") == [(1,), (2,)]
+
+    def test_text_that_isnt_json_in_a_json_column(self, lake: Lake, tmp_path: Path):
+        """Named as any refused value, before anything loads (DUCKLKD-175)."""
+        properties = {
+            "id": {"type": "integer"},
+            "j": {"type": "string", "x-sql-datatype": "json"},
+        }
+        url = _jsonl(
+            tmp_path / "a.jsonl", [{"id": 1, "j": "[1]"}, {"id": 2, "j": "{bad"}]
+        )
+        with pytest.raises(ValueError, match="can't be loaded as JSON") as e:
+            _listen(lake, [_schema(properties=properties), _batch([url], "jsonl")])
+        assert (
+            f"stream 't', BATCH file {url}, record 2, column 'j': value '{{bad' can't "
+            "be loaded as JSON, so the file wasn't loaded." in str(e.value)
+        )
 
     def test_a_value_the_cast_refuses(self, lake: Lake, tmp_path: Path):
         """The stream, the file, the column and the value; nothing is loaded."""
