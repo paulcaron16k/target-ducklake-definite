@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import time
+import uuid
 import warnings
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard
@@ -566,7 +567,14 @@ class DuckLakeConnector(SQLConnector):
 
         return "\n".join(script_parts)
 
-    def execute(self, query: str, parameters: Any = None, max_retries: int = 3) -> Any:
+    def execute(
+        self,
+        query: str,
+        parameters: Any = None,
+        max_retries: int = 3,
+        *,
+        commit_id: str | None = None,
+    ) -> Any:
         """Execute a query on the DuckDB connection with retry on transient errors.
 
         Retries, with exponential backoff, on ``duckdb.IOException`` (catalog
@@ -577,13 +585,19 @@ class DuckLakeConnector(SQLConnector):
         the next attempt (DUCKLKD-82). All other exceptions are raised
         immediately.
 
+        A data commit's script (``_commit``) passes its ``commit_id``: after
+        a failed attempt, the next one first looks for a snapshot with it,
+        and returns None without running the script again when the commit
+        landed (DUCKLKD-171).
+
         Args:
             query: SQL query to execute
             parameters: Optional parameters for the query
             max_retries: Maximum number of attempts (default 3)
+            commit_id: The data commit's id, when the query is one
 
         Returns:
-            Query result
+            Query result; None for a data commit found already applied
 
         Raises:
             DuckLakeConnectorError: If query execution fails after all retries
@@ -598,6 +612,15 @@ class DuckLakeConnector(SQLConnector):
                         f"before query {query}"
                     )
                     self._attach_catalog()
+                    step = f"Query {query}"
+                if commit_id is not None and attempt > 1:
+                    step = f"Looking for commit {commit_id} before query {query}"
+                    if self._committed(commit_id):
+                        logger.warning(
+                            "Commit %s landed before the error; not applying it again",
+                            commit_id,
+                        )
+                        return None
                     step = f"Query {query}"
                 logger.debug(f"Executing query: {query}")
                 return self._execute_once(query, parameters)
@@ -1210,12 +1233,11 @@ class DuckLakeConnector(SQLConnector):
         """Write the table's inlined rows to Parquet."""
         # A transaction of its own, so a run's flush is tagged like its
         # other data commits.
-        self.execute(
-            f"{self._begin_transaction(commit)}\n"
+        self._commit(
+            commit,
             f"CALL ducklake_flush_inlined_data({quote_literal(self.catalog_name)}, "
             f"schema_name => {quote_literal(target_schema_name)}, "
-            f"table_name => {quote_literal(table_name)});\n"
-            "COMMIT;"
+            f"table_name => {quote_literal(table_name)});",
         )
         logger.info("Flushed the inlined rows of table %s to Parquet", table_name)
 
@@ -1228,13 +1250,47 @@ class DuckLakeConnector(SQLConnector):
         ``run_id`` is this run's, with the commit's provenance when it is
         given (``CommitProvenance``, DUCKLKD-90). ``table_snapshots`` counts
         only this run's snapshots. The tag is part of the transaction's SQL,
-        so a retry carries it too. The target tags every run's commits; a
+        so a retry carries it too, with the commit's own ``commit_id``: a
+        retry first looks for it, so a commit that landed is not applied
+        twice (``_commit``, DUCKLKD-171). The target tags every run's commits; a
         connector that isn't tagging (one a test drives on a plain DuckDB
         catalog, which has no ``set_commit_message``) writes no message.
         """
         self.run_id = run_id
 
-    def _begin_transaction(self, commit: CommitProvenance | None) -> str:
+    def _commit(self, commit: CommitProvenance | None, statements: str) -> None:
+        """Run ``statements`` as one data commit, applied at most once.
+
+        When tagging, the commit's extra info carries a ``commit_id`` of its
+        own. ``execute`` retries the whole script after a transient error;
+        when the error came after the catalog committed (the connection
+        dropped before DuckDB heard back), running it again would apply the
+        commit twice, appending its rows again. So a retry first looks for
+        a snapshot with the ``commit_id``, and stops when it finds one
+        (DUCKLKD-171). An untagged connector's commit has no id to look for.
+        """
+        if self.run_id is None:
+            self.execute(f"{self._begin_transaction(commit)}\n{statements}\nCOMMIT;")
+            return
+        commit_id = uuid.uuid4().hex
+        self.execute(
+            f"{self._begin_transaction(commit, commit_id)}\n{statements}\nCOMMIT;",
+            commit_id=commit_id,
+        )
+
+    def _committed(self, commit_id: str) -> bool:
+        """Whether a snapshot of this run carries ``commit_id``."""
+        found = self._execute_once(
+            f"SELECT count(*) FROM {self.catalog_name}.snapshots() "  # noqa: S608
+            "WHERE author = ? "
+            "AND json_extract_string(commit_extra_info, '$.commit_id') = ?",
+            [COMMIT_AUTHOR, commit_id],
+        ).fetchone()
+        return bool(found and found[0])
+
+    def _begin_transaction(
+        self, commit: CommitProvenance | None, commit_id: str | None = None
+    ) -> str:
         """``BEGIN TRANSACTION``, then the commit's message when tagging.
 
         Raises:
@@ -1247,7 +1303,7 @@ class DuckLakeConnector(SQLConnector):
             msg = "a data commit of a tagged run needs its provenance (commit=)"
             raise DuckLakeConnectorError(msg)
         message = commit.message()
-        info = commit.extra_info(self.run_id)
+        info = commit.extra_info(self.run_id, commit_id)
         return (
             "BEGIN TRANSACTION;\n"
             f"CALL {self.catalog_name}.set_commit_message("
@@ -1458,14 +1514,12 @@ class DuckLakeConnector(SQLConnector):
             )
         live_only = _not_marked(bool(delete_marked_keys))
         insert_sql = f"""
-        {self._begin_transaction(commit)}
         {delete_sql}
         INSERT INTO {table_ref} ({columns_sql})
         SELECT {columns_sql} FROM {staged}{live_only};
-        COMMIT;
-        """
+        """  # noqa: S608 (identifiers and staged paths)
         logger.info(f"Inserting into table {table_name} with SQL {insert_sql}")
-        self.execute(insert_sql)
+        self._commit(commit, insert_sql)
 
     def replace_table_contents(  # noqa: PLR0913 (the files, then one option)
         self,
@@ -1503,15 +1557,12 @@ class DuckLakeConnector(SQLConnector):
                 f"SELECT {columns_sql} FROM {self._rows_to_load(staged_files)}"
                 f"{_not_marked(delete_marked)};"
             )
-        replace_sql = "\n".join(
-            [self._begin_transaction(commit), *statements, "COMMIT;"]
-        )
         logger.info(
             "Replacing the contents of table %s with %d staged file(s)",
             table_name,
             len(staged_files),
         )
-        self.execute(replace_sql)
+        self._commit(commit, "\n".join(statements))
 
     @classmethod
     def _rows_to_load(cls, staged_files: list[StagedFile]) -> str:
@@ -1589,13 +1640,11 @@ class DuckLakeConnector(SQLConnector):
         """
         table_ref = self.table_ref(target_schema_name, table_name)
         delete_sql = (
-            f"{self._begin_transaction(commit)}\n"
-            f'DELETE FROM {table_ref} WHERE "{VERSION_COLUMN}" '
-            f"IS DISTINCT FROM {int(version)};\n"
-            "COMMIT;"
+            f'DELETE FROM {table_ref} WHERE "{VERSION_COLUMN}" '  # noqa: S608 (identifiers only)
+            f"IS DISTINCT FROM {int(version)};"
         )
         logger.info("Deleting rows of %s not in version %s", table_name, version)
-        self.execute(delete_sql)
+        self._commit(commit, delete_sql)
 
     def mark_other_versions_deleted(
         self,
@@ -1615,16 +1664,14 @@ class DuckLakeConnector(SQLConnector):
         """
         table_ref = self.table_ref(target_schema_name, table_name)
         update_sql = (
-            f"{self._begin_transaction(commit)}\n"
-            f'UPDATE {table_ref} SET "{DELETED_AT_COLUMN}" = now() '
+            f'UPDATE {table_ref} SET "{DELETED_AT_COLUMN}" = now() '  # noqa: S608 (identifiers only)
             f'WHERE "{VERSION_COLUMN}" IS DISTINCT FROM {int(version)} '
-            f'AND "{DELETED_AT_COLUMN}" IS NULL;\n'
-            "COMMIT;"
+            f'AND "{DELETED_AT_COLUMN}" IS NULL;'
         )
         logger.info(
             "Marking rows of %s not in version %s as deleted", table_name, version
         )
-        self.execute(update_sql)
+        self._commit(commit, update_sql)
 
     @staticmethod
     def _build_key_match_sql(
@@ -1712,19 +1759,17 @@ class DuckLakeConnector(SQLConnector):
         table_ref = self.table_ref(target_schema_name, table_name)
         staged = quote_literal(file_location)
         combined_sql = f"""
-        {self._begin_transaction(commit)}
         DELETE FROM {table_ref} AS "target"
         USING (SELECT {staged_keys_sql} FROM {staged}) AS "staged"
         WHERE {key_match_sql};
         INSERT INTO {table_ref} ({columns_sql})
         SELECT {columns_sql} FROM {staged}{_not_marked(delete_marked)};
-        COMMIT;
-        """
+        """  # noqa: S608 (identifiers and staged paths)
 
         logger.info(f"Executing atomic merge operation on table {table_name}")
         logger.info(f"Merge SQL: {combined_sql}")
 
-        self.execute(combined_sql)
+        self._commit(commit, combined_sql)
 
     def json_to_ducklake_schema(
         self,

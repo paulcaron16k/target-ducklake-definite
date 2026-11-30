@@ -554,12 +554,13 @@ FROM my_lake.snapshots() WHERE author = 'target-ducklake';
 | Key | Value |
 | --- | --- |
 | `run_id` | the run, a fresh id per run; every commit of one run carries the same one |
+| `commit_id` | the commit, a fresh id per commit; a retry looks for it (below) |
 | `stream` | the stream whose rows the commit writes (a stream map's alias, when one renames the stream) |
 | `load_method` | `append`, `merge` or `overwrite`: the method applied, so a stream without keys appends |
 | `rows` | the staged rows the commit loads (one batch, or every batch of an overwrite), records with `_sdc_deleted_at` included; for an overwrite with keys, each batch's rows, before a key staged in several batches is reduced to its last row; left out when the commit loads no rows of its own, or a batch couldn't be counted (with a warning) |
 | `operation` | only on commits that do more, or other, than load rows: `full-refresh` when an overwrite replaces the table's rows (`load_method: overwrite`, or `overwrite_if_no_pk`), `activate-version` when ACTIVATE_VERSION deletes or marks the rows of other versions, `flush-inlined-data` when the table's inlined rows are written to Parquet (named after the stream whose end triggered it) |
 
-Each batch of an append or merge is a commit of its own; an overwrite's batches are one commit. So the rows a run staged for a stream are the sum of `rows` over its commits, which only loads carry (`activate-version` and `flush-inlined-data` commits have none). With `delete_rows_with_deleted_at`, `rows` counts the records marked deleted too, which delete rows rather than load them. The tag is part of the transaction's SQL, so a retried commit keeps it. Schema changes (CREATE, ALTER) carry no commit message. These are the facts target-iceberg writes into its snapshot summaries, under DuckLake's own column names and this target's load method names.
+Each batch of an append or merge is a commit of its own; an overwrite's batches are one commit. So the rows a run staged for a stream are the sum of `rows` over its commits, which only loads carry (`activate-version` and `flush-inlined-data` commits have none). With `delete_rows_with_deleted_at`, `rows` counts the records marked deleted too, which delete rows rather than load them. The tag is part of the transaction's SQL, so a retried commit keeps it. A connection error can hide a commit the catalog completed (the connection drops after the COMMIT reached it); so before retrying a commit, the target looks for a snapshot with its `commit_id`, and when it finds one it logs a warning and does not apply the commit again, which would append its rows twice. Schema changes (CREATE, ALTER) carry no commit message. These are the facts target-iceberg writes into its snapshot summaries, under DuckLake's own column names and this target's load method names.
 
 ### SQLite catalogs and other processes
 
