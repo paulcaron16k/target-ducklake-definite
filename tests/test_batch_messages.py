@@ -445,7 +445,7 @@ class TestRefused:
         rows = [{"ID": 1, "name": "a"}]
         if fmt == "jsonl":
             url = _jsonl(tmp_path / "a.jsonl", rows)
-            named = "no row of the file has key property"
+            named = "no record of the file has key property"
         else:
             url = _parquet(tmp_path / "a.parquet", pa.Table.from_pylist(rows))
             named = "the file has no column for key property"
@@ -467,10 +467,10 @@ class TestRefused:
 
     @pytest.mark.parametrize("line", ["[1, 2]", "5", "null", '"s"'])
     def test_a_line_that_isnt_an_object(self, lake: Lake, tmp_path: Path, line: str):
-        """Named with its row; read_json would read a null line as NULLs."""
+        """Named with its record; read_json would read a null line as NULLs."""
         (tmp_path / "a.jsonl").write_text(f'{{"id": 1}}\n{line}\n')
         url = (tmp_path / "a.jsonl").as_uri()
-        with pytest.raises(ValueError, match="row 2: the line isn't a JSON object"):
+        with pytest.raises(ValueError, match="record 2: the line isn't a JSON object"):
             _listen(lake, [_schema(), _batch([url], "jsonl")])
 
     def test_malformed_json(self, lake: Lake, tmp_path: Path):
@@ -482,34 +482,68 @@ class TestRefused:
         assert "Malformed JSON" in str(e.value)
         assert "auto_detect" not in str(e.value)
 
-    @pytest.mark.parametrize("fmt", ["jsonl", "parquet"])
-    def test_null_keys_load(self, lake: Lake, tmp_path: Path, fmt: str):
-        """A key sent as null is a key, as for a record (DUCKLKD-49)."""
-        rows = [{"id": None, "name": "a"}, {"id": None, "name": "b"}]
+    @pytest.mark.parametrize(
+        ("fmt", "where"), [("jsonl", "record 2"), ("parquet", "row 2")]
+    )
+    def test_a_null_key_is_refused(
+        self, lake: Lake, tmp_path: Path, fmt: str, where: str
+    ):
+        """A key is never null, as a PostgreSQL primary key isn't (DUCKLKD-156)."""
         if fmt == "jsonl":
-            url = _jsonl(tmp_path / "a.jsonl", rows)
+            url = _jsonl(
+                tmp_path / "a.jsonl",
+                [{"id": 1, "name": "a"}, {"id": None, "name": "b"}],
+            )
         else:
             table = pa.table(
-                {"id": pa.array([None, None], pa.int64()), "name": ["a", "b"]}
+                {"id": pa.array([1, None], pa.int64()), "name": ["a", "b"]}
             )
             url = _parquet(tmp_path / "a.parquet", table)
-        _listen(lake, [_schema(), _batch([url], fmt)])
-        assert _rows(lake, columns="id, name") == [(None, "b")]
+        with pytest.raises(ValueError) as e:
+            _listen(lake, [_schema(), _batch([url], fmt)])
+        assert (
+            f"stream 't', BATCH file {url}, {where}, key property 'id': the key is "
+            "null or missing, so the file wasn't loaded." in str(e.value)
+        )
+        assert lake.query("SELECT count(*) FROM lake.s.t") == [(0,)]
+
+    def test_a_record_without_its_key_is_refused(self, lake: Lake, tmp_path: Path):
+        """Other records having it doesn't make up for it: refused, not NULL."""
+        url = _jsonl(tmp_path / "a.jsonl", [{"id": 1, "name": "a"}, {"name": "b"}])
+        with pytest.raises(
+            ValueError, match="record 2, key property 'id': the key is null or missing"
+        ):
+            _listen(lake, [_schema(), _batch([url], "jsonl")])
+
+    def test_records_are_counted_without_blank_lines(self, lake: Lake, tmp_path: Path):
+        """DuckDB skips blank lines, so a JSONL file names records, not lines."""
+        (tmp_path / "a.jsonl").write_text('{"id": 1}\n\n\n{"id": null}\n')
+        url = (tmp_path / "a.jsonl").as_uri()
+        with pytest.raises(ValueError, match="record 2, key property 'id'"):
+            _listen(lake, [_schema(), _batch([url], "jsonl")])
+
+    def test_a_parquet_file_without_rows_needs_no_key_column(
+        self, lake: Lake, tmp_path: Path
+    ):
+        """No rows, no key to miss: it loads nothing, as an empty JSONL file does."""
+        url = _parquet(
+            tmp_path / "a.parquet", pa.table({"name": pa.array([], pa.string())})
+        )
+        _listen(lake, [_schema(), _batch([url], "parquet")])
+        assert lake.query("SELECT count(*) FROM lake.s.t") == [(0,)]
 
     def test_a_key_with_a_non_ascii_name(self, lake: Lake, tmp_path: Path):
-        """Found as the key it is, null or not; refused only when no row has it."""
+        """Found as the key it is: loaded, refused when null or never sent."""
         properties = {"é ü": {"type": ["null", "integer"]}, "v": {"type": "string"}}
         schema = _schema(keys=["é ü"], properties=properties)
-        url = _jsonl(
-            tmp_path / "a.jsonl", [{"é ü": 1, "v": "a"}, {"é ü": None, "v": "b"}]
-        )
+        url = _jsonl(tmp_path / "a.jsonl", [{"é ü": 1, "v": "a"}])
         _listen(lake, [schema, _batch([url], "jsonl")])
-        assert lake.query('SELECT "é ü", v FROM lake.s.t ORDER BY v') == [
-            (1, "a"),
-            (None, "b"),
-        ]
-        url = _jsonl(tmp_path / "b.jsonl", [{"v": "c"}])
-        with pytest.raises(ValueError, match=r"no row of the file has key property"):
+        assert lake.query('SELECT "é ü", v FROM lake.s.t ORDER BY v') == [(1, "a")]
+        url = _jsonl(tmp_path / "b.jsonl", [{"é ü": None, "v": "b"}])
+        with pytest.raises(ValueError, match="key property 'é ü': the key is null"):
+            _listen(lake, [schema, _batch([url], "jsonl")])
+        url = _jsonl(tmp_path / "c.jsonl", [{"v": "c"}])
+        with pytest.raises(ValueError, match=r"no record of the file has key property"):
             _listen(lake, [schema, _batch([url], "jsonl")])
 
     def test_one_property(self, lake: Lake, tmp_path: Path):
@@ -527,7 +561,7 @@ class TestRefused:
             ValueError, match="value 'someday' can't be loaded as DATE"
         ) as e:
             _listen(lake, [_schema(), _batch([url], "jsonl")])
-        assert f"stream 't', BATCH file {url}, row 2, column 'day'" in str(e.value)
+        assert f"stream 't', BATCH file {url}, record 2, column 'day'" in str(e.value)
         assert _rows(lake, columns="id") == [(3,)]
 
     def test_in_a_parquet_file(self, lake: Lake, tmp_path: Path):

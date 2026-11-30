@@ -1689,10 +1689,9 @@ class DuckLakeConnector(SQLConnector):
         Each key column is compared on its own, so composite keys can't collide.
         Concatenating them (``tenant || id``) made ('1', '23') match ('12', '3').
 
-        Keys compare with IS NOT DISTINCT FROM, so a NULL key value matches
-        NULL. The in-batch dedup already treats NULL keys as equal; with ``=``
-        or ``IN`` a NULL-key row was never deleted and every re-merge appended
-        another copy.
+        Keys compare with IS NOT DISTINCT FROM, which matched NULL key values
+        when they loaded (DUCKLKD-49); the staging now refuses a NULL key
+        (DUCKLKD-156), so it matters only as ``=`` would: it costs no more.
 
         Each staged key is cast to the table column's actual type, the same cast
         INSERT applies, so a staged value compares equal to the row it produced:

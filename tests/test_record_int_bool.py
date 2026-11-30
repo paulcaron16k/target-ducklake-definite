@@ -124,10 +124,10 @@ class TestIntegerText:
 
     @pytest.mark.parametrize("text", NOT_INTEGER_TEXT)
     def test_other_text_is_refused(self, tmp_path: Path, text: str) -> None:
-        """Text PostgreSQL refuses fails the batch, naming row, column and value."""
+        """Text PostgreSQL refuses fails the batch, naming record, column and value."""
         with pytest.raises(
             ValueError,
-            match=r"stream 't', batch of records, row 1, column 'v': value .* can't "
+            match=r"stream 't', batch of records, record 1, column 'v': value .* can't "
             r"be loaded as BIGINT, so the batch wasn't loaded: integer text is",
         ):
             _written(tmp_path, "BIGINT", text)
