@@ -3,7 +3,7 @@
 Integer text follows PostgreSQL's integer input, so a value that lands in
 PostgreSQL lands the same here; booleans follow one rule shared with
 map-conform: a word in any case, or a number, true when greater than 0.
-BATCH files are cast by DuckDB and are not covered here.
+BATCH files follow the same rules (``tests/test_batch_int_bool.py``).
 """
 
 from __future__ import annotations

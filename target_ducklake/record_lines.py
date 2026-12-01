@@ -505,7 +505,7 @@ def _integer(text: str) -> int:
     """
     match = _INTEGER_TEXT.fullmatch(text)
     if match is None:
-        raise _RefusedError(_INTEGER_RULE)
+        raise _RefusedError(INTEGER_RULE)
     base = match.lastgroup or "dec"
     number = int(match[base].replace("_", ""), _BASES[base])
     return -number if match["sign"] == "-" else number
@@ -531,7 +531,7 @@ BOOLEAN_RULE = (
     "a boolean is true, t, yes, y, on or 1, or false, f, no, n, off or 0 (any "
     "case), or a number: true when greater than 0"
 )
-_INTEGER_RULE = (
+INTEGER_RULE = (
     "integer text is digits, or a 0x, 0o or 0b prefix and its digits, with an "
     "optional sign and underscores between digits, as PostgreSQL reads it; "
     "round a fraction or an exponent before sending it as text"

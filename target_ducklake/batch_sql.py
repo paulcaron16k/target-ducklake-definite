@@ -50,9 +50,11 @@ from target_ducklake.duckdb_types import (
     render_type,
 )
 from target_ducklake.insert_casts import (
+    BOOLEAN,
     DATE,
     DATE_TIME,
     FRACTION,
+    INTEGER,
     TIME,
     InsertCast,
     is_timestamptz,
@@ -60,6 +62,7 @@ from target_ducklake.insert_casts import (
     type_family,
 )
 from target_ducklake.parquet_utils import staging_sql_type, staging_type
+from target_ducklake.record_lines import BOOLEAN_RULE, INTEGER_RULE
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
@@ -169,6 +172,9 @@ class BatchColumn:
             metadata value (text, a number or None).
         json_text: Where the strings of the property at the path's head are
             JSON text (``flatten.json_text_rule``), from there down.
+        table_type: The table's own type for an existing column, else "".
+            An integer or BOOLEAN column's values are read by its rule
+            (``_by_table_rule``) whatever type the stream declares.
     """
 
     name: str
@@ -177,6 +183,7 @@ class BatchColumn:
     flattened: str | None = None
     value: str | int | None = None
     json_text: JsonTextRule | None = None
+    table_type: str = ""
 
 
 @dataclass(frozen=True)
@@ -382,13 +389,46 @@ def projection(
             source.row_noun,
             names=names,
         )
-        value = _convert(expr, tree, target, at, found)
+        value = (
+            _by_table_rule(expr, tree, column, at, found)
+            if _keeps_table_rule(column, context)
+            else _convert(expr, tree, target, at, found)
+        )
         is_key = column.name.lower() in context.keys
         if is_key:
             value = f"coalesce({value}, {_null_key_refusal(at)})"
         selects.append(f"{value} AS {quote_identifier(column.name)}")
         findings += [replace(finding, key=is_key) for finding in found]
     return Projection(selects, findings, absent)
+
+
+def _keeps_table_rule(column: BatchColumn, context: StagingContext) -> bool:
+    """Whether an existing integer or BOOLEAN column's rule reads the values.
+
+    Where the stream declares another type (a string property of a BIGINT
+    column, a number property of a BOOLEAN one), as a record's are
+    (DUCKLKD-169); record lines were written by it already.
+    """
+    family = type_family(column.table_type) if column.table_type else None
+    return (
+        family in {INTEGER, BOOLEAN}
+        and family != type_family(column.column_type)
+        and not context.record_lines
+    )
+
+
+def _by_table_rule(
+    expr: str, tree: SourceType, column: BatchColumn, at: _At, found: list[Finding]
+) -> str:
+    """A value read into the table's integer or BOOLEAN type, staged as declared.
+
+    Converted by the table type's rule (PostgreSQL's integer text, or the
+    boolean rule), failing as it does, then cast to the column's staging
+    type, which the INSERT casts back losing nothing: ``'0x10'`` is staged
+    as ``'16'``, and ``-1`` for a BOOLEAN column as 0 (DUCKLKD-177).
+    """
+    value = _convert(expr, tree, parse_type(column.table_type), at, found)
+    return f"CAST({value} AS {staging_sql_type(column.column_type)})"
 
 
 def _source_value(
@@ -549,7 +589,19 @@ def _from_json(
     text of one too wide for 64 bits), or a float, whose shortest text the
     double holds.
     """
-    typed = _to_typed(text, VARCHAR, column_type, at, found)
+    first = len(found)
+    typed = _to_typed(text, VARCHAR, column_type, at, found, number_text=True)
+    if _reads_integer_text(column_type, at):
+        # A string is read by the integer rule, which refuses a fraction:
+        # the number's findings are numbers'.
+        found[first:] = [
+            replace(
+                finding,
+                values=f"CASE WHEN {kind} = 'VARCHAR' THEN []::VARCHAR[] "
+                f"ELSE {finding.values} END",
+            )
+            for finding in found[first:]
+        ]
     staged = staging_sql_type(column_type)
     if _rounds(column_type) and not at.context.record_lines:
         rounded = _rounding(
@@ -572,10 +624,150 @@ def _from_json(
     if staged == "BLOB":
         return typed
     if staged == "BOOLEAN":
+        if _reads_boolean_rule(column_type, at):
+            # A JSON number's text, as a string's, by the boolean rule.
+            return (
+                f"CASE WHEN {kind} IN ('VARCHAR', {_JSON_NUMBERS}) "
+                f"THEN {_boolean_text(text, at)} ELSE {typed} END"
+            )
         number = f"CAST(TRY_CAST({text} AS DOUBLE) AS BOOLEAN)"
         return f"CASE WHEN {kind} IN ({_JSON_NUMBERS}) THEN {number} ELSE {typed} END"
     boolean = f"CAST(CAST({text} AS BOOLEAN) AS {staged})"
+    if _reads_integer_text(column_type, at):
+        # A string is read by PostgreSQL's rule; a number is cast, rounded.
+        string = _integer_text(text, column_type, at)
+        return (
+            f"CASE WHEN {kind} = 'BOOLEAN' THEN {boolean} "
+            f"WHEN {kind} = 'VARCHAR' THEN {string} ELSE {typed} END"
+        )
     return f"CASE WHEN {kind} = 'BOOLEAN' THEN {boolean} ELSE {typed} END"
+
+
+# PostgreSQL's integer text (16 and later), lowercased and trimmed: a sign,
+# then decimal digits or a base prefix and its digits, an underscore only
+# between digits (or after the prefix), as ``record_lines`` reads it.
+_INTEGER_TEXT = (
+    "[+-]?(0x_?[0-9a-f]+(_[0-9a-f]+)*|0o_?[0-7]+(_[0-7]+)*"
+    "|0b_?[01]+(_[01]+)*|[0-9]+(_[0-9]+)*)"
+)
+# PostgreSQL's white space, trimmed around integer text.
+_SPACE = "' ' || chr(9) || chr(10) || chr(11) || chr(12) || chr(13)"
+# The most digits of each base that fold into a HUGEINT without overflow;
+# more (leading zeros aside) is out of range for any integer column.
+_BASE_DIGITS = {16: 31, 8: 42, 2: 126}
+
+
+def _reads_integer_text(column_type: str, at: _At) -> bool:
+    """Whether text into the column is read by PostgreSQL's integer rule.
+
+    An integer column's, but not in record lines, whose integer text the
+    target already read by the rule (``record_lines``), and whose strings
+    there are the exact text of numbers with a fraction, to be rounded.
+    """
+    return type_family(column_type) == INTEGER and not at.context.record_lines
+
+
+def _integer_text(text: str, column_type: str, at: _At) -> str:
+    """Text read as PostgreSQL 16 reads integer text, into an integer column.
+
+    Surrounding white space, a sign, then decimal digits or a ``0x``, ``0o``
+    or ``0b`` prefix (any case) and its digits, with single underscores
+    between digits (DUCKLKD-177), as a record's text is read. Other text
+    (``7.0``, ``1e3``, ``1__0``) fails, whatever ``value_type_checking``
+    says, as does a value out of the column's range. The digits of a prefixed
+    literal are folded into a HUGEINT: DuckDB's cast reads hexadecimal and
+    binary only into a BIGINT, unsigned, and not octal.
+    """
+    t, body, digits = "t", "b", "d"
+    magnitude = (
+        f"CASE WHEN {body}[2] NOT IN ('x', 'o', 'b') "
+        f"THEN TRY_CAST({body} AS HUGEINT) ELSE "
+        + _bind(
+            f"ltrim({body}[3:], '0')",
+            digits,
+            "CASE "
+            + " ".join(
+                f"WHEN {body}[2] = '{prefix}' THEN CASE "
+                f"WHEN length({digits}) > {limit} THEN NULL "
+                f"WHEN {digits} = '' THEN 0::HUGEINT "
+                f"ELSE list_reduce(list_transform(string_split({digits}, ''), "
+                f"lambda c: (position(c IN '0123456789abcdef') - 1)::HUGEINT), "
+                f"lambda x, y: x * {base} + y) END"
+                for prefix, base, limit in (
+                    ("x", 16, _BASE_DIGITS[16]),
+                    ("o", 8, _BASE_DIGITS[8]),
+                    ("b", 2, _BASE_DIGITS[2]),
+                )
+            )
+            + " END",
+        )
+        + " END"
+    )
+    signed = _bind(
+        f"replace(ltrim({t}, '+-'), '_', '')",
+        body,
+        f"CASE WHEN starts_with({t}, '-') THEN -({magnitude}) ELSE {magnitude} END",
+    )
+    parsed = _bind(
+        f"lower(trim({text}, {_SPACE}))",
+        t,
+        f"CASE WHEN regexp_full_match({t}, {quote_literal(_INTEGER_TEXT)}) "
+        f"THEN TRY_CAST({signed} AS {column_type}) END",
+    )
+    refusal = _refusal(text, column_type, at, reason=INTEGER_RULE)
+    value = f"coalesce({parsed}, CASE WHEN {text} IS NULL THEN NULL ELSE {refusal} END)"
+    staged = staging_sql_type(column_type)
+    return (
+        value
+        if staged == render_type(parse_type(column_type))
+        else f"CAST({value} AS {staged})"
+    )
+
+
+# Booleans by their text, trimmed and lowercased, as ``record_lines`` reads
+# them; other text is read as a number, true when greater than 0.
+_TRUE_WORDS = "'true', 't', 'yes', 'y', 'on', '1'"
+_FALSE_WORDS = "'false', 'f', 'no', 'n', 'off', '0'"
+_NUMBER_TEXT = r"[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)(e[+-]?[0-9]+)?"
+
+
+def _reads_boolean_rule(column_type: str, at: _At) -> bool:
+    """Whether a value into the column is read by the boolean rule.
+
+    A BOOLEAN column's, but not in record lines, which hold the booleans
+    the target read by the rule already (``record_lines``).
+    """
+    return type_family(column_type) == BOOLEAN and not at.context.record_lines
+
+
+def _boolean_text(text: str, at: _At) -> str:
+    """Text, or a JSON number's text, read by the boolean rule (DUCKLKD-177).
+
+    Trimmed and in any case, ``true t yes y on 1`` or ``false f no n off
+    0``; else a number, true when greater than 0: positive, with a digit
+    other than 0 before its exponent, decided on the text, so it is exact
+    at any size. Anything else fails, as a record's does.
+    """
+    t = "t"
+    mantissa = f"regexp_extract({t}, '^[+-]?([0-9.]*)', 1)"
+    body = (
+        f"CASE WHEN {t} IN ({_TRUE_WORDS}) THEN true "
+        f"WHEN {t} IN ({_FALSE_WORDS}) THEN false "
+        f"WHEN regexp_full_match({t}, {quote_literal(_NUMBER_TEXT)}) "
+        f"THEN NOT starts_with({t}, '-') AND regexp_matches({mantissa}, '[1-9]') END"
+    )
+    parsed = _bind(f"lower(trim({text}, {_SPACE}))", t, body)
+    refusal = _refusal(text, "BOOLEAN", at, reason=BOOLEAN_RULE)
+    return f"coalesce({parsed}, CASE WHEN {text} IS NULL THEN NULL ELSE {refusal} END)"
+
+
+def _boolean_number(expr: str, at: _At) -> str:
+    """A number read by the boolean rule: true when greater than 0; NaN fails."""
+    refusal = _refusal(expr, "BOOLEAN", at, reason=BOOLEAN_RULE)
+    return (
+        f"CASE WHEN {expr} IS NULL THEN NULL "
+        f"WHEN isnan(CAST({expr} AS DOUBLE)) THEN {refusal} ELSE {expr} > 0 END"
+    )
 
 
 def _significant_digits(text: str) -> str:
@@ -866,12 +1058,14 @@ def _to_text(expr: str, source: DuckDBTypeTree) -> str:
     return f"CAST({expr} AS VARCHAR)"
 
 
-def _to_typed(
+def _to_typed(  # noqa: PLR0913 (the value, then where and how)
     expr: str,
     source: DuckDBTypeTree,
     column_type: str,
     at: _At,
     found: list[Finding],
+    *,
+    number_text: bool = False,
 ) -> str:
     """A value cast to its column's type, then to that type's staging type.
 
@@ -882,6 +1076,18 @@ def _to_typed(
     fraction doesn't add digits it never had.
     """
     staged = staging_sql_type(column_type)
+    if number_text:
+        pass  # A JSON number's text: cast as a number, rounded with a finding.
+    elif _is_text(source) and _reads_integer_text(column_type, at):
+        return _integer_text(expr, column_type, at)
+    elif _reads_boolean_rule(column_type, at):
+        if _is_text(source):
+            return _boolean_text(expr, at)
+        if isinstance(source, DuckDBScalar) and type_family(source.name) in {
+            INTEGER,
+            FRACTION,
+        }:
+            return _boolean_number(expr, at)
     if staged == "BLOB":
         if _is_blob(source):
             return expr
@@ -1027,10 +1233,13 @@ def _null_key_refusal(at: _At) -> str:
     return f"error({prefix} || CAST({at.row} AS VARCHAR) || {suffix})"
 
 
-def _refusal(source: str, what: str, at: _At, kind: str | None = None) -> str:
+def _refusal(
+    source: str, what: str, at: _At, kind: str | None = None, reason: str = ""
+) -> str:
     """SQL failing the query, naming the file, the row, the column and the value.
 
-    ``kind``, the SQL of what the value is, is shown after it in parentheses.
+    ``kind``, the SQL of what the value is, is shown after it in parentheses;
+    ``reason``, why it can't be loaded, after the message.
     """
     prefix = quote_literal(f"{at.where}, {at.row_noun} ")
     column = quote_literal(f", column {at.path!r}: value '")
@@ -1039,7 +1248,8 @@ def _refusal(source: str, what: str, at: _At, kind: str | None = None) -> str:
     if kind is not None:
         shown += f" || {kind} || ')'"
     suffix = quote_literal(
-        f" can't be loaded as {what}, so the {at.unit} wasn't loaded."
+        f" can't be loaded as {what}, so the {at.unit} wasn't loaded"
+        + (f": {reason}." if reason else ".")
     )
     return (
         f"error({prefix} || CAST({at.row} AS VARCHAR) || {column} || {shown} "
