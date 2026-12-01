@@ -57,6 +57,7 @@ from target_ducklake.batch_sql import (
     StagingContext,
     jsonl_read_types,
     projection,
+    zoned_timestamp,
 )
 from target_ducklake.connector import SESSION_TIME_ZONE
 from target_ducklake.duckdb_types import (
@@ -93,6 +94,10 @@ _PARQUET_ROW = "file_row_number"
 _JSONL_ROW = "ordinality"
 # The lines of DuckDB's errors that suggest read_json options.
 _READ_JSON_HINTS = ("Try setting ", " If this error occurred during read_json")
+# DuckDB's name for a Parquet timestamp adjusted to UTC.
+_TIMESTAMPTZ = DuckDBScalar("TIMESTAMP WITH TIME ZONE")
+# Arrow time zones whose wall time is UTC's.
+_UTC_ZONES = frozenset({"UTC", "Etc/UTC", "Z", "+00:00", "-00:00", "+0000"})
 # How many values a finding shows.
 _SAMPLE_VALUES = 3
 
@@ -478,8 +483,9 @@ class _Files:
     ) -> Source:
         """A Parquet file, as ``read_parquet`` reads it, but for wide decimals.
 
-        Bytes may be UUIDs, and a DOUBLE may be a decimal wider than 38
-        digits, which only the file's Arrow schema says. DuckDB reads such a
+        Bytes may be UUIDs, a TIMESTAMPTZ may have a time zone, and a DOUBLE
+        may be a decimal wider than 38 digits, which only the file's Arrow
+        schema says (``_with_arrow_types``). DuckDB reads such a
         decimal (``decimal256``) as a DOUBLE of the wrong value, and Arrow's
         can't be scanned at all, so those columns are read by pyarrow as their
         exact text (``_wide_text``), and cast to their columns as any text is.
@@ -490,12 +496,12 @@ class _Files:
         ).fetchall()
         types = {name: parse_type(column_type) for name, column_type, *_ in described}
         wide: list[str] = []
-        if _holds(types.values(), {"BLOB", "DOUBLE"}):
+        if _holds(types.values(), {"BLOB", "DOUBLE", _TIMESTAMPTZ.name}):
             with fs.open(path, "rb") as file:
                 arrow = pq.read_schema(file)
             wide = _wide_decimals(url, arrow)
             types = {
-                name: _with_uuids(tree, arrow.field(name).type)
+                name: _with_arrow_types(tree, arrow.field(name).type)
                 if name in arrow.names
                 else tree
                 for name, tree in types.items()
@@ -746,15 +752,29 @@ def _numbered_text(file: pq.ParquetFile, wide: Sequence[str]) -> pa.RecordBatchR
     return pa.RecordBatchReader.from_batches(schema, batches())
 
 
-def _with_uuids(tree: DuckDBTypeTree, arrow: pa.DataType) -> DuckDBTypeTree:
-    """The type with each BLOB the Arrow schema says is a ``uuid`` marked so."""
+def _with_arrow_types(tree: DuckDBTypeTree, arrow: pa.DataType) -> DuckDBTypeTree:
+    """The type with what only the Arrow schema says marked, at any depth.
+
+    A BLOB the Arrow schema says is a ``uuid`` is ``UUID_BYTES``; a
+    TIMESTAMPTZ in a time zone other than UTC is ``zoned_timestamp``.
+    """
     if isinstance(arrow, pa.BaseExtensionType) and arrow.extension_name == "arrow.uuid":
         return UUID_BYTES if tree == DuckDBScalar("BLOB") else tree
+    if (
+        tree == _TIMESTAMPTZ
+        and pa.types.is_timestamp(arrow)
+        and arrow.tz is not None
+        and arrow.tz not in _UTC_ZONES
+    ):
+        return zoned_timestamp(arrow.tz)
     if isinstance(tree, DuckDBStruct) and pa.types.is_struct(arrow):
         fields = {field.name: field.type for field in arrow}
         return DuckDBStruct(
             tuple(
-                (name, _with_uuids(part, fields[name]) if name in fields else part)
+                (
+                    name,
+                    _with_arrow_types(part, fields[name]) if name in fields else part,
+                )
                 for name, part in tree.fields
             )
         )
@@ -763,7 +783,7 @@ def _with_uuids(tree: DuckDBTypeTree, arrow: pa.DataType) -> DuckDBTypeTree:
         or pa.types.is_large_list(arrow)
         or pa.types.is_fixed_size_list(arrow)
     ):
-        return DuckDBList(_with_uuids(tree.element, arrow.value_type), tree.size)
+        return DuckDBList(_with_arrow_types(tree.element, arrow.value_type), tree.size)
     return tree
 
 
