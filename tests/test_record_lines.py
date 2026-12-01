@@ -324,8 +324,9 @@ class TestRefusals:
         with pytest.raises(
             ValueError,
             match=(
-                r"stream 't', batch of records, record 2, column 'i': value 'abc' can't "
-                r"be loaded as BIGINT, so the batch wasn't loaded: integer text is"
+                r"stream 't', batch of records, record 2, column 'i': value 'abc' "
+                r"can't be loaded as BIGINT, so the batch wasn't loaded: integer "
+                r"text is"
             ),
         ):
             _load(
@@ -336,6 +337,19 @@ class TestRefusals:
         # The batch's records, and its staged file, aren't left on disk.
         staging = Path(lake.config()["temp_file_dir"])
         assert not [p for p in staging.rglob("*") if p.is_file()]
+
+    def test_text_that_isnt_json_in_a_json_column(self, lake: Lake):
+        """Named as any refused value, before the INSERT (DUCKLKD-175)."""
+        properties = {"j": {"type": "string", "x-sql-datatype": "json"}}
+        records = [{"id": 1, "j": '{"a": 1}'}, {"id": 2, "j": "{bad"}]
+        with pytest.raises(
+            ValueError,
+            match=(
+                r"stream 't', batch of records, record 2, column 'j': value "
+                r"'\{bad' can't be loaded as JSON, so the batch wasn't loaded\."
+            ),
+        ):
+            _load(lake, {**ID, **properties}, records)
 
     @pytest.mark.parametrize("id_type", ["integer", ["null", "integer"]])
     def test_a_null_key_is_refused(self, lake: Lake, id_type: object):

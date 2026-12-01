@@ -806,18 +806,20 @@ def _to_json_text(expr: str, source: DuckDBTypeTree, at: _At) -> str:
     in a JSON column is JSON text, as in a record (``record_lines``): a
     string property with ``x-sql-datatype: json``, such as a mapper's json
     column, holds its value's JSON text, kept as sent so its numbers keep
-    their digits. Text that isn't JSON fails as a record's does (named by
-    the insert's check where the column's type changed). Any other value is
+    their digits. Text that isn't JSON fails the file or batch here, naming
+    the record, the column and the value, as a value of another type does
+    (DUCKLKD-175); the INSERT's cast would fail it without them (or its
+    check names it, where the column's type changed). Any other value is
     written as JSON (bytes as base64 text). In record lines, the value is a
     string holding its JSON text.
     """
     if at.context.record_lines:
-        return expr if _is_text(source) else f"({expr} ->> '$')"
+        return _json_checked(expr if _is_text(source) else f"({expr} ->> '$')", at)
     if source == JSON:
         if _decodes(at):
             return f"CAST({_decoded(expr, at)} AS VARCHAR)"
         # A JSONL file's string is text, which is JSON text here as above.
-        text = f"({expr} ->> '$')"
+        text = _json_checked(f"({expr} ->> '$')", at)
         return (
             f"CASE WHEN json_type({expr}) = 'VARCHAR' THEN {text} "
             f"ELSE CAST({expr} AS VARCHAR) END"
@@ -829,10 +831,24 @@ def _to_json_text(expr: str, source: DuckDBTypeTree, at: _At) -> str:
                 f"CASE WHEN {_json_type(expr)} IN ({kinds}) "
                 f"THEN CAST(json({expr}) AS VARCHAR) ELSE {written} END"
             )
-        return expr
+        return _json_checked(expr, at)
     if _is_blob(source):
         expr = f"to_base64({expr})"
     return f"CAST(to_json({expr}) AS VARCHAR)"
+
+
+def _json_checked(text: str, at: _At) -> str:
+    """JSON text, failing the query where it isn't JSON.
+
+    Left to the INSERT's check where the column's type changed
+    (``StagingContext.cast_checked``), which names the column's types.
+    """
+    if at.path.lower() in at.context.cast_checked:
+        return text
+    refusal = _refusal(text, "JSON", at)
+    return (
+        f"CASE WHEN {text} IS NULL OR json_valid({text}) THEN {text} ELSE {refusal} END"
+    )
 
 
 def _to_text(expr: str, source: DuckDBTypeTree) -> str:
