@@ -78,6 +78,7 @@ if TYPE_CHECKING:
 __all__ = [
     "BatchColumn",
     "FoundValues",
+    "StagedBatch",
     "StagingContext",
     "StagingDatabase",
     "batch_encoding",
@@ -129,6 +130,19 @@ class FoundValues:
     sample: list[str]
 
 
+@dataclass(frozen=True)
+class StagedBatch:
+    """The rows of a BATCH message: read from its files, and staged.
+
+    With keys, each key's last row is staged, so fewer may be staged than
+    read. ``record_count`` counts the rows read, as it counts the records
+    received on RECORD messages, duplicates included (DUCKLKD-173).
+    """
+
+    read: int
+    staged: int
+
+
 def stage_batch(  # noqa: PLR0913 (the files and their columns, then the options)
     urls: Sequence[str],
     encoding: BaseBatchFileEncoding,
@@ -141,7 +155,7 @@ def stage_batch(  # noqa: PLR0913 (the files and their columns, then the options
     settings: Mapping[str, str],
     logger: logging.Logger,
     on_findings: Callable[[list[FoundValues]], None],
-) -> int:
+) -> StagedBatch:
     """Stage the rows of a BATCH message's files in one Parquet file.
 
     Values a cast would change (``batch_sql.Finding``) are counted first,
@@ -164,7 +178,7 @@ def stage_batch(  # noqa: PLR0913 (the files and their columns, then the options
         on_findings: Told of the values the files' casts would change.
 
     Returns:
-        The rows staged.
+        The rows read and staged.
 
     Raises:
         ValueError: For a value DuckDB can't load into its column, naming
@@ -185,7 +199,13 @@ def stage_batch(  # noqa: PLR0913 (the files and their columns, then the options
                     connection, source, projected.absent, keys, stream, logger
                 )
                 staged.append((source, projected))
-            return _write_staged(connection, staged, keys, staged_path, on_findings)
+            rows = _write_staged(connection, staged, keys, staged_path, on_findings)
+            read = (
+                sum(_rows_read(connection, source) for source, _ in staged)
+                if keys
+                else rows
+            )
+            return StagedBatch(read=read, staged=rows)
         except duckdb.Error as error:
             raise _failed(error, stream, urls) from error
 
@@ -829,6 +849,12 @@ def _count(
         ).fetchone()[0]
         found.append(FoundValues(source.url, finding, int(count), sample))
     return found
+
+
+def _rows_read(connection: duckdb.DuckDBPyConnection, source: Source) -> int:
+    """A file's rows: a Parquet file's from its metadata, a JSONL file's table's."""
+    counted = connection.execute(f"SELECT count(*) FROM {source.reader}").fetchone()  # noqa: S608 (the reader)
+    return counted[0] if counted else 0
 
 
 def _staged_rows(
