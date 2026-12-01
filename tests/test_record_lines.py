@@ -317,14 +317,14 @@ class TestStreamMaps:
 
 
 class TestRefusals:
-    """A value DuckDB can't load names the stream, the row, the column and value."""
+    """A value DuckDB can't load names the stream, the record, the column and value."""
 
-    def test_a_bad_value_names_its_row_and_column(self, lake: Lake):
-        """The record's row in its batch, from 1."""
+    def test_a_bad_value_names_its_record_and_column(self, lake: Lake):
+        """The record's position in its batch, from 1."""
         with pytest.raises(
             ValueError,
             match=(
-                r"stream 't', batch of records, row 2, column 'i': value 'abc' can't "
+                r"stream 't', batch of records, record 2, column 'i': value 'abc' can't "
                 r"be loaded as BIGINT, so the batch wasn't loaded: integer text is"
             ),
         ):
@@ -336,6 +336,23 @@ class TestRefusals:
         # The batch's records, and its staged file, aren't left on disk.
         staging = Path(lake.config()["temp_file_dir"])
         assert not [p for p in staging.rglob("*") if p.is_file()]
+
+    @pytest.mark.parametrize("id_type", ["integer", ["null", "integer"]])
+    def test_a_null_key_is_refused(self, lake: Lake, id_type: object):
+        """Sent as null, even where the tap declares it nullable (DUCKLKD-156).
+
+        A record missing its key is the singer-sdk's to refuse; one sending it
+        as null would load a NULL key, which a PostgreSQL primary key refuses
+        and which merges unrelated records into one row.
+        """
+        with pytest.raises(
+            ValueError,
+            match=(
+                r"stream 't', batch of records, record 2, key property 'id': the key "
+                r"is null or missing, so the batch wasn't loaded\. A key is never null"
+            ),
+        ):
+            _load(lake, {"id": {"type": id_type}}, [{"id": 1}, {"id": None}])
 
     def test_a_lone_surrogate_fails_the_run_leaving_no_file(self, lake: Lake):
         """Named by stream and property; the batch's file is removed."""

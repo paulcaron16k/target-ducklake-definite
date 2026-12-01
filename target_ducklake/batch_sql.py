@@ -178,12 +178,16 @@ class Source:
         reader: The table function reading it (``read_parquet(...)``).
         columns: Its columns, by name, and their types.
         row: The SQL of a row's position in the file, from 1.
+        row_noun: What a row is called in messages: a Parquet file's
+            ``row``, or a JSONL file's ``record``, which DuckDB counts
+            without its blank lines, so it isn't the line number.
     """
 
     url: str
     reader: str
     columns: Mapping[str, SourceType]
     row: str
+    row_noun: str = "row"
 
 
 @dataclass(frozen=True)
@@ -263,6 +267,7 @@ class _At:
     row: str = "NULL"
     # What a refused value keeps from loading, for messages.
     unit: str = "file"
+    row_noun: str = "row"
     depth: int = 0
     # Numbers the lambda variables that bind values (``_bind``), so no two
     # nested ones share a name.
@@ -357,10 +362,21 @@ def projection(
         if tree == _ABSENT:
             absent.append(column.name)
             expr, tree = "NULL", _NULL
-        at = _At(where, column.name, rule, context, source.row, unit, names=names)
+        at = _At(
+            where,
+            column.name,
+            rule,
+            context,
+            source.row,
+            unit,
+            source.row_noun,
+            names=names,
+        )
         value = _convert(expr, tree, target, at, found)
-        selects.append(f"{value} AS {quote_identifier(column.name)}")
         is_key = column.name.lower() in context.keys
+        if is_key:
+            value = f"coalesce({value}, {_null_key_refusal(at)})"
+        selects.append(f"{value} AS {quote_identifier(column.name)}")
         findings += [replace(finding, key=is_key) for finding in found]
     return Projection(selects, findings, absent)
 
@@ -934,12 +950,27 @@ def _json_refusal(value: str, what: str, at: _At) -> str:
     return _refusal(f"({value} ->> '$')", what, at, kind=kind)
 
 
+def _null_key_refusal(at: _At) -> str:
+    """SQL failing the query for a key column's NULL: sent null, or not sent.
+
+    A key is never NULL, as a PostgreSQL primary key column isn't: NULL keys
+    match each other in a merge, so unrelated records would replace each
+    other's rows (DUCKLKD-156).
+    """
+    prefix = quote_literal(f"{at.where}, {at.row_noun} ")
+    suffix = quote_literal(
+        f", key property {at.path!r}: the key is null or missing, so the "
+        f"{at.unit} wasn't loaded. A key is never null."
+    )
+    return f"error({prefix} || CAST({at.row} AS VARCHAR) || {suffix})"
+
+
 def _refusal(source: str, what: str, at: _At, kind: str | None = None) -> str:
     """SQL failing the query, naming the file, the row, the column and the value.
 
     ``kind``, the SQL of what the value is, is shown after it in parentheses.
     """
-    prefix = quote_literal(f"{at.where}, row ")
+    prefix = quote_literal(f"{at.where}, {at.row_noun} ")
     column = quote_literal(f", column {at.path!r}: value '")
     closing = "'" if kind is None else "' ("
     shown = f"left(CAST({source} AS VARCHAR), {_SHOWN}) || {quote_literal(closing)}"

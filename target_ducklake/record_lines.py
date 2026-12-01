@@ -737,7 +737,7 @@ class RecordLines:
         except _RefusedError as refused:
             column_type = node.integer or _BOOLEAN
             msg = (
-                f"stream {self._stream!r}, batch of records, row {self._rows + 1}, "
+                f"stream {self._stream!r}, batch of records, record {self._rows + 1}, "
                 f"column {node.label!r}: value {_shown(value)} can't be loaded as "
                 f"{column_type}, so the batch wasn't loaded: {refused}."
             )
@@ -811,7 +811,7 @@ class RecordLines:
         """
         what = "an object" if node.shape == "object" else "an array"
         return ValueError(
-            f"stream {self._stream!r}, batch of records, row {self._rows + 1}, "
+            f"stream {self._stream!r}, batch of records, record {self._rows + 1}, "
             f"column {node.label!r}: value '{format(value, 'f')[:_SHOWN]}' "
             f"(a number) can't be loaded as {what}, so the batch wasn't loaded."
         )

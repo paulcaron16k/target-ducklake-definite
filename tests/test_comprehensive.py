@@ -2647,14 +2647,6 @@ class TestMergeKeyTableTypes:
         )
         assert rows == [("a", "second")]
 
-    @pytest.mark.parametrize("key_shape", ["single", "composite"])
-    def test_null_key_value_matches_null(self, tmp_path: Path, key_shape: str):
-        """A NULL key value is replaced on re-merge, as the in-batch dedup does."""
-        keys = ["k", "id"] if key_shape == "composite" else ["k"]
-        key_prop = {"type": ["null", "string"]}
-        rows = self._load_twice(self._catalog(), tmp_path, key_prop, None, keys)
-        assert rows == [("a", "second")]
-
     def _merge_batches(
         self,
         con: duckdb.DuckDBPyConnection,
@@ -2697,46 +2689,19 @@ class TestMergeKeyTableTypes:
             "SELECT k, id, v FROM ducklake_catalog.s.t ORDER BY k NULLS FIRST, id, v"
         ).fetchall()
 
-    def test_null_keys_stay_distinct_from_other_keys(self, tmp_path: Path):
-        """(NULL, a), (NULL, b) and (x, a) are three different composite keys."""
-        rows = self._merge_batches(
-            self._catalog(),
-            tmp_path,
-            [
-                [
-                    {"k": None, "id": "a", "v": "first"},
-                    {"k": None, "id": "b", "v": "first"},
-                    {"k": "x", "id": "a", "v": "first"},
-                ],
-                [{"k": None, "id": "a", "v": "second"}],
-            ],
-        )
-        assert rows == [
-            (None, "a", "second"),
-            (None, "b", "first"),
-            ("x", "a", "first"),
-        ]
-
-    def test_existing_null_key_duplicates_collapse(self, tmp_path: Path):
-        """Duplicate NULL-key rows left by the old merge collapse on the next merge.
-
-        This is the NULL-matches-NULL rule applied to existing data: the next
-        batch carrying that key replaces every copy of it.
-        """
-        con = self._catalog()
-        con.execute("CREATE SCHEMA ducklake_catalog.s")
-        con.execute(
-            "CREATE TABLE ducklake_catalog.s.t (k VARCHAR, id VARCHAR, v VARCHAR)"
-        )
-        con.execute(
-            "INSERT INTO ducklake_catalog.s.t VALUES "
-            "(NULL, 'a', 'copy1'), (NULL, 'a', 'copy2'), (NULL, 'a', 'copy3'), "
-            "('x', 'a', 'untouched')"
-        )
-        rows = self._merge_batches(
-            con, tmp_path, [[{"k": None, "id": "a", "v": "new"}]]
-        )
-        assert rows == [(None, "a", "new"), ("x", "a", "untouched")]
+    @pytest.mark.parametrize(
+        "record",
+        [{"k": None, "id": "a", "v": "v"}, {"k": "x", "id": None, "v": "v"}],
+        ids=["first", "second"],
+    )
+    def test_a_null_key_component_is_refused(self, tmp_path: Path, record: dict):
+        """Any part of a key, as a PostgreSQL primary key's (DUCKLKD-156)."""
+        column = "k" if record["k"] is None else "id"
+        with pytest.raises(
+            ValueError,
+            match=rf"record 1, key property '{column}': the key is null or missing",
+        ):
+            self._merge_batches(self._catalog(), tmp_path, [[record]])
 
     def test_append_reads_table_metadata_once(self, tmp_path: Path):
         """Only merges need the key types; append streams don't pay for them."""
@@ -4496,7 +4461,9 @@ class TestExecuteRetry:
         """Test that execute raises DuckLakeConnectorError after exhausting retries."""
         connector = self._make_connector()
         mock_cursor = Mock()
-        mock_cursor.execute.side_effect = duckdb.IOException("Unable to connect to Postgres")
+        mock_cursor.execute.side_effect = duckdb.IOException(
+            "Unable to connect to Postgres"
+        )
         connector._connection = Mock()
         connector._connection.cursor.return_value = mock_cursor
 
@@ -4528,9 +4495,11 @@ class TestExecuteRetry:
         mock_cursor = Mock()
         mock_result = Mock()
         mock_cursor.execute.side_effect = [
-            duckdb.Error("Failed to query most recent snapshot for DuckLake: "
-                         'Failed to execute query "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ": '
-                         "SSL connection has been closed unexpectedly"),
+            duckdb.Error(
+                "Failed to query most recent snapshot for DuckLake: "
+                'Failed to execute query "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ": '
+                "SSL connection has been closed unexpectedly"
+            ),
             mock_result,
         ]
         connector._connection = Mock()
@@ -4663,6 +4632,7 @@ class TestTruncateColumnNames:
             assert sink.key_properties == ["a" * 63]
             assert long_key not in sink.flatten_schema
             assert "a" * 63 in sink.flatten_schema
+
 
 class TestStartupScriptGCS:
     """Verify GCS HMAC startup script wiring."""
@@ -5125,9 +5095,7 @@ class TestAtomicOverwrite:
         assert self._rows(con) == [(3, "new"), (4, "new")]
         assert not Path(sink.temp_file_dir).exists()
 
-    def test_a_run_that_fails_before_the_end_leaves_the_old_table(
-        self, tmp_path: Path
-    ):
+    def test_a_run_that_fails_before_the_end_leaves_the_old_table(self, tmp_path: Path):
         """Without clean_up (the run failed or was interrupted), nothing changed."""
         con = duckdb.connect()
         sink = self._sink(tmp_path, con)
@@ -5217,9 +5185,7 @@ class TestActivateVersion:
             "key_properties": ["id"],
         }
 
-    def test_rows_absent_from_the_new_version_are_marked_deleted(
-        self, tmp_path: Path
-    ):
+    def test_rows_absent_from_the_new_version_are_marked_deleted(self, tmp_path: Path):
         """By default row 2, gone at the source, is kept with _sdc_deleted_at set.
 
         When the source sends it again, its next load revives it.

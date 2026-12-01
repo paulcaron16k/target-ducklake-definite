@@ -176,7 +176,9 @@ def stage_batch(  # noqa: PLR0913 (the files and their columns, then the options
                 source = files.source(url, encoding, columns)
                 where = f"stream {stream!r}, BATCH file {url}"
                 projected = projection(source, columns, where=where, context=context)
-                _check_absent(source, projected.absent, keys, stream, logger)
+                _check_absent(
+                    connection, source, projected.absent, keys, stream, logger
+                )
                 staged.append((source, projected))
             return _write_staged(connection, staged, keys, staged_path, on_findings)
         except duckdb.Error as error:
@@ -383,26 +385,33 @@ def _write_staged(
     return connection.execute(copy).fetchone()[0]
 
 
-def _check_absent(
+def _check_absent(  # noqa: PLR0913 (the file, then what to check and tell)
+    connection: duckdb.DuckDBPyConnection,
     source: Source,
     absent: list[str],
     keys: Sequence[BatchColumn],
     stream: str,
     logger: logging.Logger,
 ) -> None:
-    """Refuse a file without a key property; warn of one without another.
+    """Refuse a file with rows but no key property; warn of one without another.
+
+    A file without rows loads none, so it has no key to miss, as a run
+    without records doesn't (DUCKLKD-156).
 
     Raises:
-        ValueError: Naming the stream, the file and the key properties, as
-            a record without one is refused.
+        ValueError: Naming the stream, the file, the key properties and the
+            file's columns, as a record without its key is refused.
     """
     if not absent:
         return
-    if missing := [key.name for key in keys if key.name in absent]:
+    missing = [key.name for key in keys if key.name in absent]
+    if missing and connection.execute(
+        f"SELECT EXISTS (SELECT 1 FROM {source.reader})"  # noqa: S608 (the reader)
+    ).fetchone() == (True,):
         msg = (
             f"stream {stream!r}, BATCH file {source.url}: the file has no column "
-            f"for key property(s) {missing}, so its rows would load without a "
-            f"key. Its columns: {sorted(source.columns)}."
+            f"for key property(s) {missing}, so the file wasn't loaded. A key is "
+            f"never null. Its columns: {sorted(source.columns)}."
         )
         raise ValueError(msg)
     logger.warning(
@@ -596,6 +605,7 @@ class _Files:
             reader=table,
             columns=source_types,
             row=_JSONL_ROW,
+            row_noun="record",
         )
 
     def _check_lines(self, url: str, options: str) -> None:
@@ -603,14 +613,16 @@ class _Files:
 
         One pass of ``read_json_objects``, each line as a whole: a line
         that isn't an object (``read_json`` reads ``null`` as a row of
-        NULLs), and whether any line has each key property, so a key sent
-        as null (a key, as for records: DUCKLKD-49) is told from one not
-        sent. ``read_json`` parses wide files several times faster than
-        ``json_transform`` of each line, so the table is filled by it, and
-        this pass is a second, lighter one.
+        NULLs), and whether any line has each key property, so a file that
+        never sends one is told so as a whole; a record without its key, or
+        with a null one, fails at staging (DUCKLKD-156). ``read_json``
+        parses wide files several times faster than ``json_transform`` of
+        each line, so the table is filled by it, and this pass is a second,
+        lighter one. Records are counted as DuckDB counts them, without
+        blank lines.
 
         Raises:
-            ValueError: Naming the stream, the file, and the row or the keys.
+            ValueError: Naming the stream, the file, and the record or the keys.
         """
         keys = [key for key in self.keys if key.path is not None and len(key.path) == 1]
         tests = [f"min({_JSONL_ROW}) FILTER (WHERE json_type(json) <> 'OBJECT')"]
@@ -627,14 +639,14 @@ class _Files:
         where = f"stream {self.stream!r}, BATCH file {url}"
         if not_object is not None:
             msg = (
-                f"{where}, row {not_object}: the line isn't a JSON object, so the "
+                f"{where}, record {not_object}: the line isn't a JSON object, so the "
                 "file wasn't loaded."
             )
             raise ValueError(msg)
         if missing := [key.name for key, has in zip(keys, had, strict=True) if not has]:
             msg = (
-                f"{where}: no row of the file has key property(s) {missing}, so its "
-                "rows would load without a key."
+                f"{where}: no record of the file has key property(s) {missing}, "
+                "so the file wasn't loaded. A key is never null."
             )
             raise ValueError(msg)
 

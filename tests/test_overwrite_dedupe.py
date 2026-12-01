@@ -91,23 +91,22 @@ class TestOneRowPerKey:
         )
         assert _rows(lake, "id, k, v") == [(1, "x", "a2"), (1, "y", "b")]
 
-    def test_null_key_values_are_one_key(
+    def test_a_null_key_value_is_refused(
         self, lake: Lake, batch_size_rows: int, *, delete_marked: bool
     ):
-        """NULL matches NULL, as in a merge (IS NOT DISTINCT FROM)."""
+        """A key is never NULL, in an overwrite as in a merge (DUCKLKD-156)."""
         properties = {**PROPERTIES, "k": {"type": ["null", "string"]}}
         records: list[dict] = [
-            {"id": 1, "k": None, "v": "a"},
             {"id": 1, "k": "x", "v": "b"},
-            {"id": 1, "k": None, "v": "a2"},
+            {"id": 1, "k": None, "v": "a"},
         ]
-        _run(
-            lake,
-            [_schema(properties, ["id", "k"]), *_records(records)],
-            batch_size_rows=batch_size_rows,
-            delete_rows_with_deleted_at=delete_marked,
-        )
-        assert _rows(lake, "id, k, v") == [(1, "x", "b"), (1, None, "a2")]
+        with pytest.raises(ValueError, match="key property 'k': the key is null"):
+            _run(
+                lake,
+                [_schema(properties, ["id", "k"]), *_records(records)],
+                batch_size_rows=batch_size_rows,
+                delete_rows_with_deleted_at=delete_marked,
+            )
 
     def test_one_instant_at_two_offsets_is_one_key(
         self, lake: Lake, batch_size_rows: int, *, delete_marked: bool

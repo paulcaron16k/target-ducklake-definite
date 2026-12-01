@@ -270,21 +270,20 @@ class TestReview:
         ) == [(1, False), (2, True), (3, False)]
 
     @pytest.mark.parametrize("load_method", ["merge", "append"])
-    def test_a_null_key_component_is_matched(self, lake: Lake, load_method: str):
-        """Finding 3: (1, NULL) is deleted by a mark on (1, NULL)."""
+    def test_a_mark_with_a_null_key_component_is_refused(
+        self, lake: Lake, load_method: str
+    ):
+        """A mark's key is a key: never NULL, so it can't delete another's row."""
         props = {"k": {"type": ["null", "string"]}}
-        records: list[dict] = [
-            {"id": 1, "k": None, "v": "a"},
-            {"id": 1, "k": "y", "v": "b"},
-        ]
         common: dict[str, Any] = {
             "keys": ["id", "k"],
             "props": props,
             "load_method": load_method,
             **ON,
         }
-        _run(lake, records, **common)
-        _run(lake, [_deleted(1, k=None)], **common)
+        _run(lake, [{"id": 1, "k": "y", "v": "b"}], **common)
+        with pytest.raises(ValueError, match="key property 'k': the key is null"):
+            _run(lake, [_deleted(1, k=None)], **common)
         assert _rows(lake, "id, k, v") == [(1, "y", "b")]
 
     def test_a_timestamptz_key_on_append(self, lake: Lake):
