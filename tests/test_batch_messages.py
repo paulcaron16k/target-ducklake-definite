@@ -698,7 +698,7 @@ class TestChanged:
         ) in warnings.text
 
     def test_json_numbers_into_a_boolean_column(self, lake: Lake, tmp_path: Path):
-        """Any number but 0 is true, as DuckDB's cast and a record make it."""
+        """True when greater than 0, as a record's (DUCKLKD-177): -1 is false."""
         properties = {"id": {"type": "integer"}, "b": {"type": ["null", "boolean"]}}
         values = [1.0, 2, -1, 1.5, 0, 0.0, True, None]
         rows = [{"id": i, "b": value} for i, value in enumerate(values)]
@@ -707,7 +707,7 @@ class TestChanged:
         assert _rows(lake, columns="b") == [
             (True,),
             (True,),
-            (True,),
+            (False,),
             (True,),
             (False,),
             (False,),

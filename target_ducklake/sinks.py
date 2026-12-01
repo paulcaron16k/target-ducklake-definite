@@ -1849,6 +1849,7 @@ class ducklakeSink(SQLSink):
                     path=path,
                     flattened=name,
                     json_text=rules.get(path[0]) if json_text else None,
+                    table_type=self._table_types.get(column["name"].lower(), ""),
                 )
             )
         return columns

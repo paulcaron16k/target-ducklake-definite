@@ -515,10 +515,10 @@ class TestExistingColumns:
         ]
 
     def test_a_value_the_cast_refuses(self, lake: Lake, tmp_path: Path):
-        """Fails the batch each way, the table unchanged.
+        """Fails the batch each way, by the integer rule, the table unchanged.
 
-        Records by the integer rule (DUCKLKD-169), naming the row; BATCH files
-        by the INSERT's check, counting the values.
+        Records (DUCKLKD-169) and BATCH files (DUCKLKD-177) alike, naming
+        the record or row, the column and the value.
         """
         earlier = {"id": {"type": "integer"}, "n": {"type": ["null", "integer"]}}
         now = {"id": {"type": "integer"}, "n": {"type": ["null", "string"]}}
@@ -532,11 +532,7 @@ class TestExistingColumns:
                 ],
             )
             script: Script = [_schema(now), Load([{"id": 2, "n": "seven"}])]
-            refused = (
-                "column 'n': value 'seven' can't be loaded as BIGINT"
-                if way == "records"
-                else "'n' is BIGINT, and 1 value"
-            )
+            refused = "column 'n': value 'seven' can't be loaded as BIGINT"
             with pytest.raises(ValueError, match=refused):
                 _listen(lake, _messages(way, tmp_path, script))
             assert lake.query("SELECT id, n FROM lake.s.t") == [(1, 5)], way
